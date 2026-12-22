@@ -14,11 +14,10 @@
 #      maxsize 10% лимита, rotate 7, compress; logrotate.timer каждые 6 часов.
 #    - nftables: собственная таблица inet debian13_setup, входящий default
 #      drop; таблица Incus inet incus не изменяется;
-#    - по желанию — установка Incus LTS 7.0 из репозитория Zabbly и btrfs-progs.
+#    - по желанию — установка Incus LTS 7.0 из Debian backports и btrfs-progs.
 #  SSH часть (по умолчанию):
 #    - sudo-пользователь, отключение root-логина, один SSH-порт (текущий),
 #      fail2ban.
-#  Не трогает VPN-протоколы и клиентские файлы.
 #
 #  Примеры:
 #    bash debian13-server-setup.sh                         # база + SSH-hardening
@@ -36,7 +35,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION="3.1.0"
+SCRIPT_VERSION="3.2.0"
 
 if [[ -t 1 ]]; then
   C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'
@@ -94,13 +93,11 @@ FIREWALL_STATE_FILE="${STATE_DIR}/firewall.env"
 BACKUP_DIR="/root/ssh-hardening-backups"
 SSH_BACKUP_DIR=""
 SSH_CONFIG_DIR="/etc/ssh/sshd_config.d"
-SSH_HARDENING_CONF="${SSH_CONFIG_DIR}/00-vpn-installer-hardening.conf"
-SSH_FORWARDING_CONF="${SSH_CONFIG_DIR}/00-vpn-installer-forwarding.conf"
-SSH_PORTS_CONF="${SSH_CONFIG_DIR}/10-vpn-installer-ports.conf"
-LEGACY_SSH_MANAGED_CONFS=(
-  "${SSH_CONFIG_DIR}/50-vpn-installer-hardening.conf"
-  "${SSH_CONFIG_DIR}/99-vpn-installer.conf"
-)
+SSH_HARDENING_CONF="${SSH_CONFIG_DIR}/00-debian13-server-setup-hardening.conf"
+SSH_FORWARDING_CONF="${SSH_CONFIG_DIR}/00-debian13-server-setup-forwarding.conf"
+SSH_PORTS_CONF="${SSH_CONFIG_DIR}/10-debian13-server-setup-ports.conf"
+SSH_SOCKET_CONF="/etc/systemd/system/ssh.socket.d/99-debian13-server-setup.conf"
+FAIL2BAN_JAIL="/etc/fail2ban/jail.d/debian13-server-setup-ssh.conf"
 NFT_CONFIG="/etc/nftables.conf"
 NFT_TABLE_FAMILY="inet"
 NFT_TABLE_NAME="debian13_setup"
@@ -152,9 +149,9 @@ usage() {
                           (нужно указать явно; -y его не заменяет)
   --no-fail2ban           Не настраивать fail2ban
   --fail2ban              Включить fail2ban (по умолчанию)
-  --incus                 Установить Incus LTS 7.0 из репозитория Zabbly
-                          (lts-7.0), btrfs-progs для btrfs storage pool и
-                          запустить incus.service без вопроса
+  --incus                 Установить Incus LTS 7.0 из Debian backports
+                          (trixie-backports), btrfs-progs для btrfs storage
+                          pool и запустить incus.service без вопроса
   --no-incus              Не устанавливать Incus и не задавать вопрос
   --allow-tcp <ports>     Дополнительные входящие TCP-порты (через запятую или
                           пробел); добавляются в сохраняемый список nftables
@@ -186,8 +183,9 @@ usage() {
     (файлы до 10% лимита/сутки, хранение 14 дней); logrotate настраивается
     на daily, maxsize 10% лимита (10..500M), rotate 7 с сжатием, а
     logrotate.timer запускается каждые 6 часов;
-  - в интерактивном режиме предлагается установить Incus LTS 7.0 (по
-    умолчанию — нет). Для неинтерактивной установки используйте --incus;
+  - в интерактивном режиме предлагается установить Incus LTS 7.0 из Debian
+    backports (по умолчанию — нет). Для неинтерактивной установки используйте
+    --incus;
   - nftables: таблица inet debian13_setup с default deny на входящем трафике
     (loopback, established/related, служебный ICMP/ICMPv6, DHCP-клиент, SSH и
     явно разрешённые порты). Для мостов Incus разрешаются DHCP/DNS до хоста.
@@ -212,9 +210,10 @@ usage() {
     --allow-tcp/--allow-udp.
   - Пароль сгенерированного администратора сохраняется в
     /etc/ssh-hardening/admin-credentials.txt (600).
-  - --incus устанавливает Incus 7.0.x LTS и btrfs-progs из официального
-    репозитория Zabbly (ключ и отпечаток проверяются скриптом). Администратор
-    добавляется в группы incus-admin и incus, если уже создан.
+  - --incus подключает Debian backports (trixie-backports), устанавливает
+    Incus 7.0.x LTS и btrfs-progs из backports и запускает incus.service.
+    Сторонние apt-источники Incus отключаются. Администратор добавляется в
+    группы incus-admin и incus, если уже создан.
   - В конце интерактивной базовой установки запускаются
     dpkg-reconfigure locales и dpkg-reconfigure tzdata. При --yes,
     --dry-run или отсутствии TTY они пропускаются.
@@ -593,51 +592,17 @@ install_base_packages() {
 install_incus() {
   [[ "$INCUS_INSTALL" == "1" ]] || return 0
   if [[ "$DRY_RUN" == "1" ]]; then
-    ok "Incus dry-run: ключ Zabbly (отпечаток 4EFC 5906 96CB 15B8 7C73 A3AD 82CC 8797 C838 DCFD), репозиторий lts-7.0, пакеты incus и btrfs-progs, запуск incus.service"
+    ok "Incus dry-run: Debian backports (trixie-backports), пакеты incus и btrfs-progs, запуск incus.service"
     return 0
   fi
 
-  info "Установка Incus LTS 7.0 из репозитория Zabbly..."
+  info "Установка Incus LTS 7.0 из Debian backports..."
   export DEBIAN_FRONTEND=noninteractive
-  local expected_fpr="4EFC590696CB15B87C73A3AD82CC8797C838DCFD"
-  local key_tmp key_fpr gnupg_home keyring_dir repo_file repo_tmp
-  local codename arch f repo_backup_dir="" incus_ver ready=0 existing_ver="" api_info=""
+  local codename arch backports_suite backports_file backports_tmp
+  local f backup_apt_dir=""
+  local candidate="" installed_pkg_ver="" incus_ver ready=0 existing_ver="" api_info=""
   local incus_group group_ok=0
-
-  if command -v incus >/dev/null 2>&1; then
-    existing_ver=$(timeout 5 incus --version 2>/dev/null | head -n1 || true)
-    if [[ -n "$existing_ver" && ! "$existing_ver" =~ ^(6\.|7\.0(\.|$)) ]]; then
-      warn "Incus: обнаружена версия ${existing_ver}. Автоматически переключать её на LTS 7.0 с возможным даунгрейдом не буду — обновите Incus вручную."
-      return 1
-    fi
-  fi
-
-  if ! command -v gpg >/dev/null 2>&1; then
-    info "Incus: установка gnupg для проверки ключа репозитория..."
-    apt-get update -y >/dev/null 2>&1 || { warn "Incus: apt-get update не удался"; return 1; }
-    apt-get install -y --no-install-recommends gnupg >/dev/null 2>&1 \
-      || { warn "Incus: не удалось установить gnupg"; return 1; }
-  fi
-
-  key_tmp=$(mktemp /tmp/zabbly-key.XXXXXX) || { warn "Incus: не удалось создать временный файл ключа"; return 1; }
-  if ! curl -fsSL --proto '=https' --tlsv1.2 https://pkgs.zabbly.com/key.asc -o "$key_tmp"; then
-    rm -f "$key_tmp"
-    warn "Incus: не удалось загрузить ключ https://pkgs.zabbly.com/key.asc"
-    return 1
-  fi
-  gnupg_home=$(mktemp -d /tmp/zabbly-gnupg.XXXXXX) || { rm -f "$key_tmp"; return 1; }
-  key_fpr=$(GNUPGHOME="$gnupg_home" gpg --batch --show-keys --with-colons "$key_tmp" 2>/dev/null \
-    | awk -F: '$1=="fpr" {print toupper($10); exit}' || true)
-  rm -rf "$gnupg_home"
-  if [[ "$key_fpr" != "$expected_fpr" ]]; then
-    rm -f "$key_tmp"
-    warn "Incus: отпечаток ключа Zabbly не совпадает (получено: ${key_fpr:-пусто}, ожидалось: ${expected_fpr}) — репозиторий не добавляю"
-    return 1
-  fi
-  keyring_dir="/etc/apt/keyrings"
-  install -d -m 755 "$keyring_dir" || { rm -f "$key_tmp"; return 1; }
-  install -m 644 "$key_tmp" "${keyring_dir}/zabbly.asc" || { rm -f "$key_tmp"; return 1; }
-  rm -f "$key_tmp"
+  local -a apt_files=()
 
   # shellcheck disable=SC1091
   codename=$(. /etc/os-release 2>/dev/null; printf '%s' "${VERSION_CODENAME:-}")
@@ -646,54 +611,91 @@ install_incus() {
     warn "Incus: не удалось определить codename Debian или архитектуру (codename='${codename}', arch='${arch}')"
     return 1
   fi
+  backports_suite="${codename}-backports"
+  backports_file="/etc/apt/sources.list.d/debian13-server-setup-backports.sources"
 
-  repo_file="/etc/apt/sources.list.d/zabbly-incus-lts-7.0.sources"
-  # Другие ветки Zabbly (lts-6.0, stable, daily) не должны подменять LTS 7.0.
-  for f in /etc/apt/sources.list.d/zabbly-incus-*.sources /etc/apt/sources.list.d/zabbly-incus-*.list; do
-    [[ -f "$f" && "$f" != "$repo_file" ]] || continue
-    if [[ -z "$repo_backup_dir" ]]; then
-      if ! mkdir -p "$BACKUP_DIR" || ! repo_backup_dir=$(mktemp -d "${BACKUP_DIR}/incus-apt-XXXXXX"); then
-        warn "Incus: не удалось создать каталог резервной копии для старых источников apt"
-        return 1
-      fi
-    fi
-    if ! mv -f "$f" "${repo_backup_dir}/$(basename "$f")"; then
-      warn "Incus: не удалось убрать старый источник ${f}"
+  if command -v incus >/dev/null 2>&1; then
+    existing_ver=$(timeout 5 incus --version 2>/dev/null | head -n1 || true)
+    if [[ -n "$existing_ver" && ! "$existing_ver" =~ ^(6\.|7\.0(\.|$)) ]]; then
+      warn "Incus: обнаружена версия ${existing_ver}. Автоматически переключать её на LTS 7.0 из backports не буду — обновите Incus вручную."
       return 1
     fi
-    info "Incus: старый источник $(basename "$f") перемещён в ${repo_backup_dir}"
+  fi
+
+  # Отключаем сторонние apt-источники Incus, оставшиеся от прежних запусков.
+  for f in /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; do
+    [[ -f "$f" && "$f" != "$backports_file" ]] || continue
+    if grep -Eq 'https?://[^[:space:]]*/incus/(lts-|stable|daily)' "$f" 2>/dev/null; then
+      if [[ -z "$backup_apt_dir" ]]; then
+        if ! mkdir -p "$BACKUP_DIR" || ! backup_apt_dir=$(mktemp -d "${BACKUP_DIR}/incus-apt-XXXXXX"); then
+          warn "Incus: не удалось создать каталог резервной копии для сторонних источников apt"
+          return 1
+        fi
+      fi
+      if ! mv -f "$f" "${backup_apt_dir}/$(basename "$f")"; then
+        warn "Incus: не удалось отключить сторонний источник ${f}"
+        return 1
+      fi
+      info "Incus: сторонний apt-источник $(basename "$f") отключён (резервная копия: ${backup_apt_dir})"
+    fi
   done
 
-  repo_tmp=$(mktemp /etc/apt/sources.list.d/.zabbly-incus.XXXXXX) || { warn "Incus: не удалось создать временный файл источника apt"; return 1; }
-  if ! cat > "$repo_tmp" <<EOF
+  # Подключаем Debian backports, если он ещё не настроен в системе.
+  for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+    [[ -f "$f" ]] && apt_files+=("$f")
+  done
+  if (( ${#apt_files[@]} == 0 )) \
+     || ! grep -Eq "(^|[[:space:]])${backports_suite}([[:space:]]|$)" "${apt_files[@]}" 2>/dev/null; then
+    backports_tmp=$(mktemp /etc/apt/sources.list.d/.debian-backports.XXXXXX) \
+      || { warn "Incus: не удалось создать временный файл источника backports"; return 1; }
+    if ! cat > "$backports_tmp" <<EOF
 Enabled: yes
 Types: deb
-URIs: https://pkgs.zabbly.com/incus/lts-7.0
-Suites: ${codename}
-Components: main
+URIs: https://deb.debian.org/debian
+Suites: ${backports_suite}
+Components: main contrib non-free-firmware
 Architectures: ${arch}
-Signed-By: /etc/apt/keyrings/zabbly.asc
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
 EOF
-  then
-    rm -f "$repo_tmp"
-    warn "Incus: не удалось записать источник apt"
-    return 1
+    then
+      rm -f "$backports_tmp"
+      warn "Incus: не удалось записать источник Debian backports"
+      return 1
+    fi
+    chmod 644 "$backports_tmp"
+    mv -f "$backports_tmp" "$backports_file" \
+      || { rm -f "$backports_tmp"; warn "Incus: не удалось установить ${backports_file}"; return 1; }
+    info "Incus: подключён Debian backports (${backports_suite})"
+  else
+    info "Incus: Debian backports уже настроен (${backports_suite})"
   fi
-  chmod 644 "$repo_tmp"
-  mv -f "$repo_tmp" "$repo_file" || { rm -f "$repo_tmp"; warn "Incus: не удалось установить ${repo_file}"; return 1; }
 
   if ! apt-get update -y >/dev/null 2>&1; then
-    warn "Incus: apt-get update с репозиторием Zabbly завершился с ошибкой"
+    warn "Incus: apt-get update с Debian backports завершился с ошибкой"
     return 1
   fi
-  if ! apt-get install -y incus btrfs-progs; then
-    warn "Incus: apt-get install incus btrfs-progs завершился с ошибкой"
+  candidate=$(apt-cache policy incus 2>/dev/null | awk '/Candidate:/ {print $2; exit}' || true)
+  if [[ -z "$candidate" || "$candidate" == "(none)" ]]; then
+    warn "Incus: пакет incus не найден в ${backports_suite}"
+    return 1
+  fi
+  if [[ "$candidate" != *~bpo* ]]; then
+    warn "Incus: кандидат '${candidate}' не является пакетом Debian backports (${backports_suite})"
+    return 1
+  fi
+  if ! apt-get install -y -t "$backports_suite" incus btrfs-progs; then
+    warn "Incus: apt-get install -t ${backports_suite} incus btrfs-progs завершился с ошибкой"
     return 1
   fi
 
   incus_ver=$(incus --version 2>/dev/null | head -n1 || true)
   if [[ ! "$incus_ver" =~ ^7\.0(\.|$) ]]; then
     warn "Incus: установленная версия '${incus_ver:-неизвестно}' не принадлежит ветке 7.0 LTS"
+    return 1
+  fi
+  installed_pkg_ver=$(dpkg-query -W -f='${Version}' incus 2>/dev/null || true)
+  if [[ "$installed_pkg_ver" != *~bpo* ]]; then
+    warn "Incus: установленный пакет incus ${installed_pkg_ver:-?} не из backports — возможно, уже установлена более новая версия из другого источника; автоматический даунгрейд не выполняю."
     return 1
   fi
   if ! command -v btrfs >/dev/null 2>&1 || ! command -v mkfs.btrfs >/dev/null 2>&1; then
@@ -751,7 +753,7 @@ EOF
   else
     info "Incus: пользователь ${ADMIN_USER} ещё не создан — добавьте его в группы incus-admin и incus вручную при необходимости"
   fi
-  ok "Incus LTS ${incus_ver} установлен и запущен; btrfs-progs установлен (репозиторий lts-7.0)"
+  ok "Incus LTS ${incus_ver} установлен и запущен; btrfs-progs установлен (Debian backports)"
   return 0
 }
 
@@ -1001,7 +1003,7 @@ net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_tw_reuse = 1
 net.ipv4.tcp_fin_timeout = 15
-    # Не забираем в ephemeral-диапазон порты VPN/SSH/веб-сервисов (80, 443,
+    # Не забираем в ephemeral-диапазон порты SSH/веб-сервисов (80, 443,
     # 2124, 8444-8452): иначе после перезагрузки возможен конфликт bind.
     net.ipv4.ip_local_port_range = 32768 60999
 EOF
@@ -1769,7 +1771,7 @@ reload_ssh_service() {
 
 sshd_config_test() {
   local ssh_bin="$1" log
-  log=$(mktemp /tmp/vpn-sshd-test.XXXXXX) \
+  log=$(mktemp /tmp/server-setup-sshd-test.XXXXXX) \
     || { warn "Не удалось создать временный файл для sshd -t"; return 1; }
   if ! "$ssh_bin" -t >"$log" 2>&1; then
     cat "$log" >&2 || true
@@ -1864,24 +1866,24 @@ configure_ssh_ports() {
   for f in /etc/ssh/sshd_config "${SSH_CONFIG_DIR}"/*.conf; do
     if [[ ! -f "$f" ]]; then continue; fi
     if [[ "$f" == "$SSH_PORTS_CONF" ]]; then continue; fi
-    sed -i -E 's/^([[:space:]]*Port[[:space:]]+)/# [vpn-installer] \1/' "$f" 2>/dev/null || true
+    sed -i -E 's/^([[:space:]]*Port[[:space:]]+)/# [debian13-server-setup] \1/' "$f" 2>/dev/null || true
   done
   mkdir -p "$SSH_CONFIG_DIR"
   {
-    echo "# Managed by vpn-installer"
+    echo "# Managed by debian13-server-setup.sh"
     for p in "${desired[@]}"; do echo "Port ${p}"; done
   } > "$SSH_PORTS_CONF"
   chmod 600 "$SSH_PORTS_CONF"
-  if [[ -d /etc/systemd/system/ssh.socket.d && -f /etc/systemd/system/ssh.socket.d/10-vpn-installer.conf ]] && ! service_active ssh.socket; then
-    rm -f /etc/systemd/system/ssh.socket.d/10-vpn-installer.conf
+  if [[ -f "$SSH_SOCKET_CONF" ]] && ! service_active ssh.socket; then
+    rm -f "$SSH_SOCKET_CONF"
   fi
   if service_active ssh.socket; then
-    mkdir -p /etc/systemd/system/ssh.socket.d
+    mkdir -p "$(dirname "$SSH_SOCKET_CONF")"
     {
       echo "[Socket]"
       echo "ListenStream="
       for p in "${desired[@]}"; do echo "ListenStream=${p}"; done
-    } > /etc/systemd/system/ssh.socket.d/10-vpn-installer.conf
+    } > "$SSH_SOCKET_CONF"
   fi
   if ! sshd_config_test "$ssh_bin"; then
     restore_ssh_configs
@@ -1910,7 +1912,7 @@ write_ssh_hardening_conf() {
   if [[ "$SSH_KEYS_ONLY" == "1" ]]; then pwauth="no"; fi
   mkdir -p "$SSH_CONFIG_DIR" || return 1
   {
-    echo "# Managed by vpn-installer"
+    echo "# Managed by debian13-server-setup.sh"
     echo "PubkeyAuthentication yes"
     echo "PasswordAuthentication ${pwauth}"
     echo "KbdInteractiveAuthentication no"
@@ -1945,7 +1947,7 @@ ssh_ports_file_matches() {
 write_ssh_forwarding_conf() {
   mkdir -p "$SSH_CONFIG_DIR" || return 1
   {
-    echo "# Managed by vpn-installer"
+    echo "# Managed by debian13-server-setup.sh"
     echo "# AllowTcpForwarding нужен для ssh -D (SOCKS5)"
     echo "AllowTcpForwarding yes"
   } > "$SSH_FORWARDING_CONF" || return 1
@@ -1954,22 +1956,50 @@ write_ssh_forwarding_conf() {
 }
 
 remove_legacy_managed_ssh_conf() {
-  local f
+  local f socket_old managed
+  local -a candidates=(
+    "${SSH_CONFIG_DIR}"/00-*-hardening.conf
+    "${SSH_CONFIG_DIR}"/00-*-forwarding.conf
+    "${SSH_CONFIG_DIR}"/10-*-ports.conf
+    "${SSH_CONFIG_DIR}"/50-*-hardening.conf
+  )
   if [[ -z "$SSH_BACKUP_DIR" || ! -d "$SSH_BACKUP_DIR" ]]; then
     warn "SSH: резервная копия конфигурации отсутствует — устаревшие файлы не удаляю."
     return 0
   fi
-  for f in "${LEGACY_SSH_MANAGED_CONFS[@]}"; do
+  for f in "${candidates[@]}"; do
     [[ -f "$f" ]] || continue
-    if ! grep -qF '# Managed by vpn-installer' "$f" 2>/dev/null \
-       && ! grep -qE '^[[:space:]]*AllowTcpForwarding[[:space:]]+yes[[:space:]]*$' "$f" 2>/dev/null; then
-      warn "SSH: ${f} не похож на управляемый vpn-installer — оставляю без изменений."
+    case "$f" in
+      "$SSH_HARDENING_CONF"|"$SSH_FORWARDING_CONF"|"$SSH_PORTS_CONF") continue ;;
+    esac
+    managed=0
+    case "$f" in
+      *-hardening.conf)
+        grep -qE '^[[:space:]]*ClientAliveInterval[[:space:]]+300([[:space:]]|$)' "$f" 2>/dev/null && managed=1 ;;
+      *-forwarding.conf)
+        grep -qE '^[[:space:]]*AllowTcpForwarding[[:space:]]+yes([[:space:]]|$)' "$f" 2>/dev/null && managed=1 ;;
+      *-ports.conf)
+        grep -qE '^[[:space:]]*Port[[:space:]]+[0-9]+' "$f" 2>/dev/null && managed=1 ;;
+    esac
+    if [[ "$managed" != "1" ]]; then
+      warn "SSH: ${f} не похож на файл, созданный прежней версией скрипта — оставляю без изменений."
       continue
     fi
     if rm -f "$f"; then
       info "SSH: удалён устаревший файл ${f} (резервная копия сохранена)"
     else
       warn "SSH: не удалось удалить устаревший файл ${f}"
+    fi
+  done
+  for socket_old in /etc/systemd/system/ssh.socket.d/10-*-installer*.conf; do
+    [[ -f "$socket_old" && "$socket_old" != "$SSH_SOCKET_CONF" ]] || continue
+    if grep -qE '^\[Socket\]' "$socket_old" 2>/dev/null \
+       && grep -qE '^ListenStream=' "$socket_old" 2>/dev/null; then
+      if rm -f "$socket_old"; then
+        info "SSH: удалён устаревший socket drop-in ${socket_old} (резервная копия сохранена)"
+      else
+        warn "SSH: не удалось удалить устаревший socket drop-in ${socket_old}"
+      fi
     fi
   done
   return 0
@@ -2116,17 +2146,17 @@ test_admin_login() {
   local -a ports=("$@")
   command -v ssh >/dev/null 2>&1 || return 2
   local askpass log rc=0 p
-  askpass=$(mktemp /tmp/vpn-askpass.XXXXXX) \
+  askpass=$(mktemp /tmp/server-setup-askpass.XXXXXX) \
     || { warn "Не удалось создать временный askpass-скрипт"; return 2; }
-  log=$(mktemp /tmp/vpn-ssh-test.XXXXXX) \
+  log=$(mktemp /tmp/server-setup-ssh-test.XXXXXX) \
     || { rm -f "$askpass"; warn "Не удалось создать временный лог SSH-проверки"; return 2; }
-  # Внутренний $VPN_TEST_PASSWORD должен раскрываться уже в askpass-скрипте.
+  # Внутренний $SETUP_TEST_PASSWORD должен раскрываться уже в askpass-скрипте.
   # shellcheck disable=SC2016
-  printf '#!/bin/sh\nprintf "%%s\\n" "$VPN_TEST_PASSWORD"\n' > "$askpass"
+  printf '#!/bin/sh\nprintf "%%s\\n" "$SETUP_TEST_PASSWORD"\n' > "$askpass"
   chmod 700 "$askpass"
   for p in "${ports[@]}"; do
     : > "$log"
-    if VPN_TEST_PASSWORD="$pass" SSH_ASKPASS="$askpass" SSH_ASKPASS_REQUIRE=force DISPLAY=:0 \
+    if SETUP_TEST_PASSWORD="$pass" SSH_ASKPASS="$askpass" SSH_ASKPASS_REQUIRE=force DISPLAY=:0 \
        timeout 15 setsid -w ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
        -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 \
        -o ConnectTimeout=5 -p "$p" "${user}@127.0.0.1" 'id -un' </dev/null >"$log" 2>&1; then
@@ -2150,7 +2180,7 @@ test_admin_key_login() {
   done
   if [[ -z "$key" ]]; then return 2; fi
   local log
-  log=$(mktemp /tmp/vpn-ssh-test.XXXXXX) \
+  log=$(mktemp /tmp/server-setup-ssh-test.XXXXXX) \
     || { warn "Не удалось создать временный лог SSH-проверки"; return 2; }
   for p in "${ports[@]}"; do
     : > "$log"
@@ -2169,7 +2199,7 @@ test_admin_key_login() {
 
 configure_fail2ban() {
   local -a ports=("$@")
-  local csv ssh_unit="ssh.service"
+  local csv ssh_unit="ssh.service" legacy_jail backup_dir
   csv=$(printf '%s\n' "${ports[@]}" | tr '\n' ',' | sed 's/,$//')
   if service_active sshd && ! service_active ssh; then
     ssh_unit="sshd.service"
@@ -2179,7 +2209,18 @@ configure_fail2ban() {
       || { warn "Не удалось установить fail2ban"; return 0; }
   fi
   mkdir -p /etc/fail2ban/jail.d
-  cat > /etc/fail2ban/jail.d/vpn-installer-ssh.conf <<EOF
+  for legacy_jail in /etc/fail2ban/jail.d/*-installer-ssh.conf; do
+    [[ -f "$legacy_jail" && "$legacy_jail" != "$FAIL2BAN_JAIL" ]] || continue
+    if grep -qE '^\[sshd\]' "$legacy_jail" 2>/dev/null; then
+      backup_dir="${BACKUP_DIR}/fail2ban-$(date +%Y%m%d-%H%M%S)"
+      if mkdir -p "$backup_dir" && cp -a "$legacy_jail" "$backup_dir/" && rm -f "$legacy_jail"; then
+        info "fail2ban: устаревший jail-файл $(basename "$legacy_jail") перемещён в ${backup_dir}"
+      else
+        warn "fail2ban: не удалось убрать устаревший jail-файл ${legacy_jail}"
+      fi
+    fi
+  done
+  cat > "$FAIL2BAN_JAIL" <<EOF
 [sshd]
 enabled = true
 port = ${csv}
@@ -2191,9 +2232,9 @@ ignoreip = 127.0.0.1/8 ::1
 journalmatch = _SYSTEMD_UNIT=${ssh_unit}
 EOF
   if [[ -n "${FAIL2BAN_BANACTION:-}" ]]; then
-    printf 'banaction = %s\n' "$FAIL2BAN_BANACTION" >> /etc/fail2ban/jail.d/vpn-installer-ssh.conf
+    printf 'banaction = %s\n' "$FAIL2BAN_BANACTION" >> "$FAIL2BAN_JAIL"
   else
-    printf 'banaction = nftables\n' >> /etc/fail2ban/jail.d/vpn-installer-ssh.conf
+    printf 'banaction = nftables\n' >> "$FAIL2BAN_JAIL"
   fi
   systemctl enable fail2ban >/dev/null 2>&1 || true
   if ! systemctl restart fail2ban; then
@@ -2262,13 +2303,13 @@ harden_ssh() {
   ssh_bin=$(command -v sshd 2>/dev/null || echo /usr/sbin/sshd)
   if [[ "$SSH_KEYS_ONLY" == "1" ]]; then expected_pwauth="no"; fi
   # Эффективный PermitRootLogin определяем ДО удаления устаревших managed-файлов:
-  # иначе старый 50-vpn-installer-hardening.conf мог бы временно снять защиту при reload.
+  # иначе старый managed-файл мог бы временно снять защиту при reload.
   root_effective=$(sshd_effective_value "$ssh_bin" permitrootlogin || true)
   if [[ "$root_effective" == "no" ]]; then root_already_no=1; fi
   if [[ "$root_already_no" == "1" ]]; then phase="final"; else phase="pre"; fi
 
-  # Managed-файлы 00-vpn-installer-* сортируются раньше 00password.conf и
-  # 50-cloud-init.conf, поэтому выигрывают при first-value-wins в OpenSSH.
+  # Managed-файлы 00-debian13-server-setup-* сортируются раньше 00password.conf
+  # и 50-cloud-init.conf, поэтому выигрывают при first-value-wins в OpenSSH.
   if ! write_ssh_forwarding_conf; then
     restore_ssh_configs
     firewall_restore_ssh_ports "${previous_ports[@]}" || true
@@ -2491,7 +2532,7 @@ print_setup_summary() {
         "$([[ "$AUTO_UPDATES" == "1" ]] && echo 'on' || echo 'off')"
       printf '  DRY-RUN:       логи: journald ≤%sM/14d; logrotate daily/maxsize %sM/rotate 7/compress, таймер каждые 6ч\n' "${LOG_LIMIT_MB:-500}" "${LOG_ROTATE_MAXSIZE_MB:-50}"
       if [[ "$INCUS_INSTALL" == "1" ]]; then
-        printf '  DRY-RUN:       Incus: установить LTS 7.0 из репозитория Zabbly lts-7.0\n'
+        printf '  DRY-RUN:       Incus: установить LTS 7.0 из Debian backports (trixie-backports)\n'
       else
         printf '  DRY-RUN:       Incus: не устанавливать\n'
       fi

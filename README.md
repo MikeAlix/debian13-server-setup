@@ -36,7 +36,7 @@
 - Доступ к консоли VPS или панели провайдера — на случай ошибки при смене
   SSH-порта или firewall.
 - Новый SSH-порт должен быть открыт в firewall/security group провайдера.
-- Для установки Incus нужен доступ к `pkgs.zabbly.com` и архивам Debian.
+- Для установки Incus нужен доступ к `deb.debian.org` (Debian backports).
 
 ## Быстрый старт
 
@@ -63,7 +63,7 @@ sudo bash debian13-server-setup.sh
 5. Спрашивает, установить ли Incus LTS 7.0 (по умолчанию — **нет**).
 6. Создаёт/проверяет администратора, проверяет вход на выбранном порту,
    отключает прямой root-логин, настраивает fail2ban и nftables.
-7. Если выбран Incus — подключает официальный репозиторий Zabbly `lts-7.0`,
+7. Если выбран Incus — подключает Debian backports (`trixie-backports`),
    устанавливает и запускает Incus 7.0.x LTS, добавляет администратора в
    группы `incus-admin` и `incus`.
 8. В конце запускает `dpkg-reconfigure locales` и `dpkg-reconfigure tzdata`
@@ -148,7 +148,7 @@ sudo bash debian13-server-setup.sh --dry-run
 | `--ssh-password-auth` | Разрешить парольный вход (отменить `--ssh-keys-only`) |
 | `--allow-unverified-ssh` | Явно разрешить отключение root, если вход администратора нельзя проверить автоматически |
 | `--no-fail2ban` / `--fail2ban` | Управление fail2ban (по умолчанию включён) |
-| `--incus` | Установить Incus LTS 7.0 из Zabbly `lts-7.0`, `btrfs-progs` и добавить администратора в `incus-admin`/`incus` без вопроса |
+| `--incus` | Установить Incus LTS 7.0 из Debian backports, `btrfs-progs` и добавить администратора в `incus-admin`/`incus` без вопроса |
 | `--no-incus` | Не устанавливать Incus и не задавать вопрос |
 | `--allow-tcp <ports>` | Добавить входящие TCP-порты в сохраняемый список nftables |
 | `--allow-udp <ports>` | Добавить входящие UDP-порты в сохраняемый список nftables |
@@ -200,7 +200,7 @@ sudo bash debian13-server-setup.sh --dry-run
 - `somaxconn = 4096`, `tcp_max_syn_backlog = 4096`.
 - `tcp_fastopen = 3`, `tcp_slow_start_after_idle = 0`, `tcp_tw_reuse = 1`.
 - Диапазон локальных портов `32768–60999` — не пересекается с портами
-  SSH/VPN и веб-сервисов.
+  SSH и веб-сервисов.
 - Security sysctl: `dmesg_restrict`, `kptr_restrict`, Yama, protected
   hardlinks/symlinks/fifos/regular, `rp_filter`, запрет redirects/source route,
   `tcp_syncookies`.
@@ -426,9 +426,9 @@ sudo ss -lntup
 7. Управляемые drop-in-файлы имеют префикс `00-`:
 
    ```text
-   /etc/ssh/sshd_config.d/00-vpn-installer-hardening.conf
-   /etc/ssh/sshd_config.d/00-vpn-installer-forwarding.conf
-   /etc/ssh/sshd_config.d/10-vpn-installer-ports.conf
+   /etc/ssh/sshd_config.d/00-debian13-server-setup-hardening.conf
+   /etc/ssh/sshd_config.d/00-debian13-server-setup-forwarding.conf
+   /etc/ssh/sshd_config.d/10-debian13-server-setup-ports.conf
    ```
 
    Они имеют приоритет над типовыми `00password.conf` и
@@ -450,7 +450,7 @@ sudo ss -lntup
 - Повторный запуск без `--admin-password` и без локального приватного ключа
   не сможет проверить вход и завершится ошибкой; это защита от случайного
   отключения root. Укажите пароль или `--allow-unverified-ssh`.
-- Скрипт не меняет VPN-протоколы, домен, сертификаты и `/root/vpn-client`.
+- Скрипт не меняет домен, сертификаты и пользовательские файлы.
 - Если WinSCP/SFTP после входа под `debianuser` показывает
   `Error code: 3` / `Permission denied`, это не отказ SSH-аутентификации,
   а попытка открыть недоступный `/root`. Укажите в настройках сессии
@@ -465,20 +465,25 @@ sudo ss -lntup
 
 При согласии скрипт:
 
-1. Скачивает ключ репозитория `https://pkgs.zabbly.com/key.asc` и проверяет его
-   отпечаток:
-   `4EFC 5906 96CB 15B8 7C73 A3AD 82CC 8797 C838 DCFD`.
-   При несовпадении установка прекращается.
-2. Сохраняет ключ в `/etc/apt/keyrings/zabbly.asc`.
-3. Подключает официальный репозиторий Zabbly ветки LTS 7.0:
-   `https://pkgs.zabbly.com/incus/lts-7.0`, файл
-   `/etc/apt/sources.list.d/zabbly-incus-lts-7.0.sources`, для codename
-   текущего Debian и его архитектуры. Другие источники Zabbly Incus
-   (`lts-6.0`, `stable`, `daily`) перемещаются в резервную копию, чтобы
-   установилась именно ветка 7.0 LTS.
-4. Выполняет `apt-get update` и `apt-get install -y incus btrfs-progs`.
-5. Проверяет, что установлена версия ветки `7.0.x` LTS и доступны утилиты
-   `btrfs`/`mkfs.btrfs`.
+1. Определяет codename Debian и архитектуру. Для Debian 13 используется
+   `trixie-backports`.
+2. Отключает сторонние apt-источники Incus, оставшиеся от прежних запусков,
+   перемещая их в `/root/ssh-hardening-backups/incus-apt-*`.
+3. Если Debian backports ещё не подключён, создаёт
+   `/etc/apt/sources.list.d/debian13-server-setup-backports.sources` с
+   `Suites: trixie-backports`, компонентами
+   `main contrib non-free-firmware` и штатным ключом Debian
+   `/usr/share/keyrings/debian-archive-keyring.gpg`.
+4. Выполняет `apt-get update`, проверяет, что кандидат `incus` — пакет
+   backports (версия содержит `~bpo`), и устанавливает:
+
+   ```bash
+   apt-get install -y -t trixie-backports incus btrfs-progs
+   ```
+
+5. Проверяет, что установленный пакет `incus` действительно из backports,
+   версия принадлежит ветке `7.0.x` LTS, а утилиты `btrfs`/`mkfs.btrfs`
+   доступны.
 6. Создаёт группы `incus-admin` и `incus`, если их ещё нет, включает
    `incus.socket`, `incus-user.socket` и `incus.service`, перезапускает
    `incus.service` (чтобы демон заново определил доступные storage-драйверы) и
@@ -487,9 +492,10 @@ sudo ss -lntup
    `incus-admin` и `incus` (`usermod -aG incus-admin,incus`). Для применения
    членства в группах нужен новый вход.
 
-Если уже установлен Incus ветки новее 7.0 (например, feature-релиз 7.1),
-скрипт не выполняет рискованный автоматический даунгрейд и завершается с
-предупреждением.
+Если уже установлен Incus версии новее доступной в backports или из другого
+источника, скрипт не выполняет рискованный автоматический даунгрейд и
+завершается с предупреждением. Для чистой установки из backports достаточно
+`--incus`.
 
 Для storage pool `btrfs` Incus требует пакет `btrfs-progs`; скрипт ставит его
 вместе с Incus. На Debian 13 поддержка файловой системы btrfs входит в
@@ -545,7 +551,7 @@ sudo incus network list
 
 ## fail2ban
 
-`debian13-server-setup.sh` создаёт `/etc/fail2ban/jail.d/vpn-installer-ssh.conf`:
+`debian13-server-setup.sh` создаёт `/etc/fail2ban/jail.d/debian13-server-setup-ssh.conf`:
 
 - порт берётся из `sshd -T` (текущий SSH-порт);
 - `backend = systemd`;
@@ -574,7 +580,7 @@ sudo fail2ban-client get sshd findtime
 sudo fail2ban-client get sshd maxretry
 
 # Какой порт настроен и какой порт реально слушает sshd
-sudo grep -E '^port[[:space:]]*=' /etc/fail2ban/jail.d/vpn-installer-ssh.conf
+sudo grep -E '^port[[:space:]]*=' /etc/fail2ban/jail.d/debian13-server-setup-ssh.conf
 sudo sshd -T | awk '$1=="port"{print $2}'
 
 # Проверить действующую конфигурацию jail (port, journalmatch и т. д.)
@@ -609,6 +615,11 @@ sudo fail2ban-client status sshd
 - Бэкапы исходных конфигураций journald/logrotate:
   `/root/ssh-hardening-backups/logging-*`.
 - Бэкапы старых источников apt Incus: `/root/ssh-hardening-backups/incus-apt-*`.
+- Бэкапы устаревших jail-файлов fail2ban:
+  `/root/ssh-hardening-backups/fail2ban-*`.
+- При обновлении с прежних версий скрипта его устаревшие SSH drop-in,
+  socket-файл и jail-файл удаляются после резервного копирования; чужие
+  конфигурации не затрагиваются.
 - Повторный запуск не меняет пароль существующего администратора и
   перепроверяет порты/root/fail2ban.
 - `PS1` и записи `/etc/fstab` не дублируются.
