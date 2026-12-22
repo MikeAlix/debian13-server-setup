@@ -1,0 +1,532 @@
+# debian13-server-setup.sh — базовая настройка Debian 13, nftables, SSH и Incus
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+![Debian 13](https://img.shields.io/badge/Debian-13%20trixie-A81D33?logo=debian&logoColor=white)
+
+`debian13-server-setup.sh` настраивает сервер Debian 13: обновляет уже
+установленные пакеты через `apt-get upgrade`, ставит базовые пакеты и
+утилиты (включая `net-tools` и `nftables`), терминал, swap, sysctl/BBR,
+автообновления, NTP, имя хоста, локаль/часовой пояс, SSH-доступ, fail2ban,
+входящий firewall на нативном nftables и по желанию устанавливает Incus LTS 7.0.
+
+Скрипт **не устанавливает VPN-протоколы и не меняет клиентские файлы**.
+
+## Содержание
+
+- [Требования](#требования)
+- [Быстрый старт](#быстрый-старт)
+- [Основные сценарии](#основные-сценарии)
+- [Ключевые опции](#ключевые-опции)
+- [Что делает базовая часть](#что-делает-базовая-часть)
+- [nftables](#nftables)
+- [SSH-hardening](#ssh-hardening)
+- [Incus LTS 7.0](#incus-lts-70)
+- [fail2ban](#fail2ban)
+- [Повторный запуск и состояние](#повторный-запуск-и-состояние)
+- [Проверка](#проверка)
+- [Файлы](#файлы)
+
+## Требования
+
+- Debian 13 (`trixie`), systemd, root.
+- Для интерактивного выбора имени хоста, администратора, SSH-порта, Incus,
+  swap, swappiness и `dpkg-reconfigure locales/tzdata` нужен TTY.
+- Доступ к консоли VPS или панели провайдера — на случай ошибки при смене
+  SSH-порта или firewall.
+- Новый SSH-порт должен быть открыт в firewall/security group провайдера.
+- Для установки Incus нужен доступ к `pkgs.zabbly.com` и архивам Debian.
+
+## Быстрый старт
+
+```bash
+chmod +x debian13-server-setup.sh
+sudo bash debian13-server-setup.sh
+```
+
+Перед интерактивными вопросами скрипт выполняет `apt-get update` и
+`apt-get upgrade -y` для уже установленных пакетов в неинтерактивном режиме
+(`NEEDRESTART_MODE=a`), и только затем устанавливает новые пакеты.
+
+В интерактивном режиме скрипт:
+
+1. Предлагает изменить имя хоста в `/etc/hostname` (с обновлением
+   `/etc/hosts`; пустой ввод оставляет текущее значение).
+2. Спрашивает имя администратора (по умолчанию `debianuser` или значение из
+   состояния).
+3. Предлагает перенести SSH на другой порт и запросить новый порт. Если
+   согласиться, после успешной проверки входа старый порт закрывается, остаётся
+   только новый.
+4. Спрашивает, установить ли Incus LTS 7.0 (по умолчанию — **нет**).
+5. Создаёт/проверяет администратора, проверяет вход на выбранном порту,
+   отключает прямой root-логин, настраивает fail2ban и nftables.
+6. Если выбран Incus — подключает официальный репозиторий Zabbly `lts-7.0`,
+   устанавливает и запускает Incus 7.0.x LTS, добавляет администратора в
+   группы `incus-admin` и `incus`.
+7. В конце запускает `dpkg-reconfigure locales` и `dpkg-reconfigure tzdata`
+   и выводит напоминание перезагрузить сервер:
+
+   ```text
+   Для применения всех изменений необходима перезагрузка сервера:
+     sudo reboot
+   ```
+
+`--yes` отключает обычные подтверждения, но **не заменяет проверку входа
+администратора**: без известного пароля или рабочего локального ключа скрипт
+остановится, если явно не указан `--allow-unverified-ssh`. `--yes` также не
+устанавливает Incus: для этого нужен явный `--incus`.
+
+## Основные сценарии
+
+```bash
+# Только база: пакеты, PS1, swappiness, swap, tuning, NTP, locales/tzdata, nftables
+sudo bash debian13-server-setup.sh --base-only
+
+# Только SSH-hardening и nftables, без базовых изменений
+sudo bash debian13-server-setup.sh --ssh-only
+
+# Перенести SSH на один порт 2222; порт 22 будет закрыт после проверки входа
+sudo bash debian13-server-setup.sh --ssh-ports "2222"
+
+# Оставить единственный SSH-порт 22
+sudo bash debian13-server-setup.sh --ssh-ports "22"
+
+# Свой администратор и ключ, без парольного входа
+sudo bash debian13-server-setup.sh --admin-user myadmin \
+  --admin-pubkey "ssh-ed25519 AAAA..." --ssh-keys-only
+
+# Если приватного ключа на сервере нет и вход нельзя проверить автоматически
+sudo bash debian13-server-setup.sh --admin-user myadmin \
+  --admin-pubkey "ssh-ed25519 AAAA..." --ssh-keys-only --allow-unverified-ssh
+
+# Установить Incus LTS 7.0 без интерактивного вопроса
+sudo bash debian13-server-setup.sh --incus
+
+# Не устанавливать Incus и не задавать вопрос
+sudo bash debian13-server-setup.sh --no-incus
+
+# Дополнительно открыть TCP 443/8443 и UDP 443 в nftables
+sudo bash debian13-server-setup.sh --allow-tcp "443,8443" --allow-udp "443"
+
+# Без fail2ban
+sudo bash debian13-server-setup.sh --no-fail2ban
+
+# База без интерактивных locales/tzdata и без swap
+sudo bash debian13-server-setup.sh --base-only --no-swap --no-locale-config --yes
+
+# Статус / план
+sudo bash debian13-server-setup.sh --list
+sudo bash debian13-server-setup.sh --dry-run
+```
+
+## Ключевые опции
+
+| Опция | Назначение |
+|---|---|
+| `--base-only`, `--no-ssh-hardening` | Только база: пакеты, PS1, swappiness, swap, sysctl, NTP; SSH/fail2ban не изменяет |
+| `--ssh-only` | Только SSH-hardening и nftables, без базовых пакетов, PS1, swap и tuning |
+| `--swappiness <0..100>` | Значение `vm.swappiness` (по умолчанию `1`) |
+| `--swap-size <GB>` | Создать `/swapfile` указанного размера (1..128 ГБ) без вопросов |
+| `--no-swap` | Не создавать swapfile |
+| `--no-auto-updates` | Не включать `unattended-upgrades` |
+| `--no-tuning` | Не применять sysctl/BBR-тюнинг |
+| `--no-locale-config` | Не запускать интерактивные `dpkg-reconfigure locales/tzdata` |
+| `--ssh-ports <list>` | SSH-порты через пробел/запятую; явное значение заменяет текущий/сохранённый список |
+| `--admin-user <name>` | Имя sudo-пользователя (по умолчанию `debianuser`) |
+| `--admin-password <pass>` | Пароль администратора (иначе спросит или сгенерирует) |
+| `--admin-pubkey <key>` | Добавить публичный SSH-ключ администратору |
+| `--ssh-keys-only` | Отключить парольный вход (нужен рабочий ключ) |
+| `--ssh-password-auth` | Разрешить парольный вход (отменить `--ssh-keys-only`) |
+| `--allow-unverified-ssh` | Явно разрешить отключение root, если вход администратора нельзя проверить автоматически |
+| `--no-fail2ban` / `--fail2ban` | Управление fail2ban (по умолчанию включён) |
+| `--incus` | Установить Incus LTS 7.0 из Zabbly `lts-7.0`, `btrfs-progs` и добавить администратора в `incus-admin`/`incus` без вопроса |
+| `--no-incus` | Не устанавливать Incus и не задавать вопрос |
+| `--allow-tcp <ports>` | Добавить входящие TCP-порты в сохраняемый список nftables |
+| `--allow-udp <ports>` | Добавить входящие UDP-порты в сохраняемый список nftables |
+| `--no-firewall` | Не настраивать nftables (не рекомендуется) |
+| `--dry-run` | Показать план, ничего не меняя |
+| `--list`, `--status` | Показать текущее состояние SSH, nftables, Incus и сервера |
+| `-y`, `--yes` | Отвечать «да» на подтверждения с ответом «да» по умолчанию |
+| `-h`, `--help` | Справка |
+| `--version` | Версия |
+
+## Что делает базовая часть
+
+1. Выполняет `apt-get update` и `apt-get upgrade -y` для уже установленных
+   пакетов (неинтерактивно, с `NEEDRESTART_MODE=a`), чтобы обновить систему
+   до установки новых пакетов; локальные изменённые conffile-конфигурации
+   сохраняются (`--force-confold`).
+2. Устанавливает пакеты: `openssh-server`, `openssh-client`, `sudo`,
+   `iproute2`, `net-tools`, `nftables`, `ca-certificates`, `curl`, `openssl`,
+   `util-linux`, `mc`, `nano`, `htop`, `systemd-timesyncd`, `locales`, `tzdata`,
+   `unattended-upgrades`; для SSH-hardening — `fail2ban`, `python3-systemd`.
+   Пакеты `incus` и `btrfs-progs` устанавливаются только при выборе Incus.
+3. Добавляет цветной `PS1` в `.bashrc` пользователей `root`, администратора
+   и `/etc/skel/.bashrc` без дублирования.
+4. Пишет `/etc/sysctl.d/99-swappiness.conf` со значением `vm.swappiness`.
+   Если swap не активен, выводит предупреждение.
+5. Интерактивно предлагает создать `/swapfile` (по умолчанию 2 ГБ) и
+   добавляет запись в `/etc/fstab`. Если `/swapfile` уже активен, проверяет
+   наличие записи в `fstab`. Неинтерактивно swap создаётся только с
+   `--swap-size`.
+6. Включает `unattended-upgrades`, NTP (`systemd-timesyncd`), security/network
+   sysctl и BBR + `fq`, если ядро поддерживает BBR.
+7. В интерактивном режиме предлагает изменить `/etc/hostname`, обновляет
+   запись `127.0.1.1` в `/etc/hosts` и сохраняет резервные копии в
+   `/root/ssh-hardening-backups/hostname-*`.
+8. Настраивает nftables (см. раздел ниже) и включает `nftables.service`.
+9. В конце интерактивно запускает `dpkg-reconfigure locales` и
+   `dpkg-reconfigure tzdata`. Пропускает их при `--yes`, отсутствии TTY
+   или с флагом `--no-locale-config`.
+10. Выводит напоминание о перезагрузке.
+
+### Сетевые параметры sysctl
+
+- TCP congestion control: `bbr` (если доступен), qdisc `fq`.
+- `net.core.rmem_max` и `wmem_max`: 16 МБ; увеличенные `tcp_rmem`/`tcp_wmem`.
+- `somaxconn = 4096`, `tcp_max_syn_backlog = 4096`.
+- `tcp_fastopen = 3`, `tcp_slow_start_after_idle = 0`, `tcp_tw_reuse = 1`.
+- Диапазон локальных портов `32768–60999` — не пересекается с портами
+  SSH/VPN и веб-сервисов.
+- Security sysctl: `dmesg_restrict`, `kptr_restrict`, Yama, protected
+  hardlinks/symlinks/fifos/regular, `rp_filter`, запрет redirects/source route,
+  `tcp_syncookies`.
+- `tcp_bbr` добавляется в `/etc/modules-load.d/tcp_bbr.conf`, если BBR доступен.
+- `net.ipv4.ip_forward` скрипт не включает и маршрутизацию не настраивает:
+  forwarding для своих сетей включает и обслуживает Incus.
+
+## nftables
+
+Скрипт управляет **только собственной таблицей** `inet debian13_setup` в
+`/etc/nftables.conf`. Он не выполняет `flush ruleset`, не удаляет и не
+переписывает таблицу Incus `inet incus`, таблицу fail2ban или чужие таблицы.
+Обновление собственной таблицы выполняется атомарно: `nft -c -f` проверяет
+временный файл, затем `nft -f /etc/nftables.conf` заменяет только
+`inet debian13_setup`.
+
+Политика входящей цепочки:
+
+- `policy drop` для нового входящего трафика;
+- разрешены `loopback`, `established,related`, служебный ICMP/ICMPv6 (ошибки,
+  ping, NDP/RA), ответы DHCPv4/DHCPv6-клиенту;
+- разрешены TCP-порты SSH и дополнительные TCP-порты из сохраняемого списка;
+- разрешены дополнительные UDP-порты из сохраняемого списка;
+- для мостов Incus (`incusbr*`, а также обнаруженных exact-имён) разрешены
+  только DHCP/DNS до хоста: UDP 53/67/547 и TCP 53;
+- остальное входящее отбрасывается.
+
+Исходящий трафик не ограничивается: отдельной output-цепочки с drop нет.
+Для forwarded-трафика создаётся цепочка `forward` с `policy drop`: чужой
+transit-трафик через сервер не пропускается. Разрешён forwarding только для
+интерфейсов Incus: мостов `incusbr*`/обнаруженных имён мостов и host-side
+интерфейсов `veth*` (routed NIC) и `tap*` (ВМ). NAT, ACL и маршрутизацию сетей
+Incus ведёт сам Incus в своей таблице; наши правила лишь не перекрывают его
+forwarded-трафик и не дублируют его ACL.
+
+### Совместимость с Incus
+
+- Incus ведёт правила в отдельной таблице `inet incus`; скрипт к ней не
+  обращается.
+- В `/etc/nftables.conf` нет `flush ruleset`, поэтому загрузка или перезапуск
+  `nftables.service` не стирает правила Incus.
+- Для входящего трафика от мостов Incus к хосту скрипт разрешает DHCP/DNS по
+  маске `incusbr*`. Если у существующей сети Incus имя моста не начинается с
+  `incusbr`, скрипт получает точное имя через `incus network list` и добавляет
+  его в правила.
+- Forward-цепочка скрипта пропускает трафик через интерфейсы Incus
+  (`incusbr*`/точные имена, `veth*`, `tap*`) к цепочкам Incus, а весь остальной
+  forwarded-трафик отбрасывает.
+- Если создать новую сеть Incus с нестандартным именем моста уже после запуска
+  скрипта, перезапустите скрипт, чтобы добавить это имя в nftables. Сети с
+  именами `incusbr*` (включая стандартную `incusbr0`) работают без повторного
+  запуска.
+- Скрипт не запускает `incus admin init`. После установки выполните инициализацию
+  отдельно, например `sudo incus admin init`.
+
+### Порты и перенос SSH
+
+При первом включении nftables скрипт сохраняет уже слушающие публичные TCP/UDP
+порты (кроме loopback и текущих SSH-портов), чтобы не отключить работающие
+сервисы. Если на хосте уже есть мосты Incus, автоматическое сохранение
+пропускается — перечислите нужные порты явно через `--allow-tcp`/`--allow-udp`.
+
+Сохранённый список находится в `/etc/ssh-hardening/firewall.env`. Повторный
+запуск не открывает новые слушающие порты автоматически: используются
+сохранённый список, порты из `--allow-tcp`/`--allow-udp` и актуальные SSH-порты.
+Чтобы закрыть дополнительный порт, удалите его из `firewall.env` и перезапустите
+скрипт.
+
+При переносе SSH (например, `22 -> 2222`) скрипт сначала разрешает в nftables и
+старый, и новый порт. Старый порт удаляется из правил только после успешной
+проверки входа на новом порту. При откате конфигурации SSH правила возвращаются
+к прежним портам.
+
+Существующий `/etc/nftables.conf`, не принадлежащий скрипту, сохраняется в
+`/root/ssh-hardening-backups/nftables-*`, после чего заменяется управляемым
+файлом. Другие firewall-менеджеры и их правила скрипт не удаляет; не используйте
+их одновременно с `debian13-server-setup.sh`.
+
+`--no-firewall` полностью отключает применение правил и сохранение списка
+портов. В этом режиме SSH-порты нужно открывать самостоятельно.
+
+### Основные команды nftables
+
+```bash
+# Собственная таблица скрипта и таблица Incus
+sudo nft list table inet debian13_setup
+sudo nft list table inet incus
+
+# Все правила (только просмотр, ничего не сбрасывает)
+sudo nft list ruleset
+
+# Проверить конфигурацию перед перезагрузкой
+sudo nft -c -f /etc/nftables.conf
+
+# Реально слушающие порты
+sudo ss -lntup
+```
+
+Не используйте `nft flush ruleset` и не удаляйте таблицу `inet incus` вручную:
+это удалит правила Incus.
+
+## SSH-hardening
+
+1. Создаёт sudo-пользователя. Имя можно ввести интерактивно или задать через
+   `--admin-user`; по умолчанию `debianuser`.
+2. Копирует `/root/.ssh/authorized_keys` новому пользователю, если у него ещё
+   нет ключей, и/или добавляет ключ из `--admin-pubkey`.
+3. Задаёт пароль: из `--admin-password`, интерактивно или генерирует случайный.
+   Сгенерированный пароль сохраняется в
+   `/etc/ssh-hardening/admin-credentials.txt` (0600) и печатается.
+   `--admin-password` включает парольный вход, если в этом же запуске не
+   указан `--ssh-keys-only`. При интерактивном вводе и несовпадении пароля
+   скрипт выводит предупреждение и просит ввести пару заново, не завершая
+   работу.
+4. Оставляет один SSH-порт. На чистом сервере это текущий `22`; интерактивно
+   можно перенести SSH на указанный порт (например, `2222`). Явный
+   `--ssh-ports` заменяет порт. Старый порт закрывается в sshd и в nftables
+   только после успешной проверки входа на новом порту.
+5. До отключения root проверяет реальный вход администратора через локальный
+   `ssh` на каждом выбранном порту. Если проверить вход нельзя (нет известного
+   пароля или локального приватного ключа), скрипт останавливается и
+   откатывает изменения. Для осознанного продолжения есть
+   `--allow-unverified-ssh`; `--yes` его не заменяет.
+6. Отключает прямой root-логин (`PermitRootLogin no`) и проверяет эффективные
+   значения через `sshd -T`: `PasswordAuthentication`,
+   `KbdInteractiveAuthentication`, `AllowTcpForwarding`,
+   `PermitRootLogin`.
+7. Управляемые drop-in-файлы имеют префикс `00-`:
+
+   ```text
+   /etc/ssh/sshd_config.d/00-vpn-installer-hardening.conf
+   /etc/ssh/sshd_config.d/00-vpn-installer-forwarding.conf
+   /etc/ssh/sshd_config.d/10-vpn-installer-ports.conf
+   ```
+
+   Они имеют приоритет над типовыми `00password.conf` и
+   `50-cloud-init.conf` благодаря first-value-wins в OpenSSH.
+8. Включает fail2ban для SSH-порта.
+
+### Важно про SSH
+
+- При смене порта **сначала откройте новый порт в firewall/security group
+  провайдера**. nftables скрипт настроит сам, но внешний firewall он не меняет.
+- Если вход перестал работать, используйте консоль VPS или панель
+  провайдера. Не закрывайте текущую SSH-сессию, пока не проверите новую.
+- `--admin-password` в командной строке виден в истории процессов; лучше
+  использовать `--admin-pubkey` + `--ssh-keys-only` или вводить пароль
+  интерактивно.
+- После первого входа смените пароль администратора:
+  `passwd debianuser` (или выбранное имя) и удалите
+  `/etc/ssh-hardening/admin-credentials.txt`.
+- Повторный запуск без `--admin-password` и без локального приватного ключа
+  не сможет проверить вход и завершится ошибкой; это защита от случайного
+  отключения root. Укажите пароль или `--allow-unverified-ssh`.
+- Скрипт не меняет VPN-протоколы, домен, сертификаты и `/root/vpn-client`.
+- Если WinSCP/SFTP после входа под `debianuser` показывает
+  `Error code: 3` / `Permission denied`, это не отказ SSH-аутентификации,
+  а попытка открыть недоступный `/root`. Укажите в настройках сессии
+  начальный каталог `/home/debianuser` или `/`.
+
+## Incus LTS 7.0
+
+В интерактивном режиме базовая установка спрашивает:
+`Установить Incus LTS 7.0 (контейнеры и виртуальные машины)? [y/N]`.
+По умолчанию ответ — нет. Для автоматической установки используйте `--incus`;
+`--no-incus` отключает вопрос.
+
+При согласии скрипт:
+
+1. Скачивает ключ репозитория `https://pkgs.zabbly.com/key.asc` и проверяет его
+   отпечаток:
+   `4EFC 5906 96CB 15B8 7C73 A3AD 82CC 8797 C838 DCFD`.
+   При несовпадении установка прекращается.
+2. Сохраняет ключ в `/etc/apt/keyrings/zabbly.asc`.
+3. Подключает официальный репозиторий Zabbly ветки LTS 7.0:
+   `https://pkgs.zabbly.com/incus/lts-7.0`, файл
+   `/etc/apt/sources.list.d/zabbly-incus-lts-7.0.sources`, для codename
+   текущего Debian и его архитектуры. Другие источники Zabbly Incus
+   (`lts-6.0`, `stable`, `daily`) перемещаются в резервную копию, чтобы
+   установилась именно ветка 7.0 LTS.
+4. Выполняет `apt-get update` и `apt-get install -y incus btrfs-progs`.
+5. Проверяет, что установлена версия ветки `7.0.x` LTS и доступны утилиты
+   `btrfs`/`mkfs.btrfs`.
+6. Создаёт группы `incus-admin` и `incus`, если их ещё нет, включает
+   `incus.socket`, `incus-user.socket` и `incus.service`, перезапускает
+   `incus.service` (чтобы демон заново определил доступные storage-драйверы) и
+   ждёт готовности.
+7. Если пользователь-администратор уже создан, добавляет его в группы
+   `incus-admin` и `incus` (`usermod -aG incus-admin,incus`). Для применения
+   членства в группах нужен новый вход.
+
+Если уже установлен Incus ветки новее 7.0 (например, feature-релиз 7.1),
+скрипт не выполняет рискованный автоматический даунгрейд и завершается с
+предупреждением.
+
+Для storage pool `btrfs` Incus требует пакет `btrfs-progs`; скрипт ставит его
+вместе с Incus. На Debian 13 поддержка файловой системы btrfs входит в
+штатное ядро. Если Incus уже был установлен этим скриптом, повторный запуск с
+`--incus` доустановит `btrfs-progs` и перезапустит `incus.service`, чтобы
+работающий демон увидел новый драйвер. Проверить доступность можно так:
+
+```bash
+command -v mkfs.btrfs
+command -v btrfs
+sudo incus admin init   # выбрать драйвер btrfs для storage pool
+sudo incus storage list
+```
+
+Для виртуальных машин драйвер `btrfs` в Incus считается менее эффективным
+(образ VM хранится файлом на btrfs); для контейнеров он поддерживается.
+
+### Если `btrfs` не появился в `incus admin init`
+
+Incus проверяет наличие утилит драйверов при запуске демона. Если
+`btrfs-progs` был установлен уже после старта `incusd`, в меню останется
+старый список (`dir, truenas`). Перезапустите сервис и повторите инициализацию:
+
+```bash
+command -v btrfs
+command -v mkfs.btrfs
+btrfs version
+sudo systemctl restart incus.service
+sudo systemctl status incus --no-pager
+sudo incus admin init
+```
+
+Для свежего запуска скрипта с `--incus` перезапуск выполняется автоматически.
+
+Скрипт **не выполняет** `incus admin init` и не создаёт storage pool/сети
+автоматически. После установки:
+
+```bash
+sudo incus admin init
+# или минимальная инициализация:
+# sudo incus admin init --minimal
+
+sudo systemctl status incus --no-pager
+sudo incus version
+sudo incus network list
+```
+
+Если создаётся стандартная сеть `incusbr0`, её имя покрывается маской
+`incusbr*` в nftables. Для нестандартных имён мостов перезапустите
+`debian13-server-setup.sh`, чтобы они были добавлены в правила. Подробнее о
+сетевой модели и firewall Incus:
+<https://linuxcontainers.org/incus/docs/main/howto/network_bridge_firewalld/>.
+
+## fail2ban
+
+`debian13-server-setup.sh` создаёт `/etc/fail2ban/jail.d/vpn-installer-ssh.conf`:
+
+- порт берётся из `sshd -T` (текущий SSH-порт);
+- `backend = systemd`;
+- `banaction = nftables` (можно переопределить через `FAIL2BAN_BANACTION`);
+- `maxretry = 5`, `findtime = 10m`, `bantime = 1h`;
+- `ignoreip = 127.0.0.1/8 ::1`;
+- `journalmatch` привязан к systemd-юниту SSH.
+
+Fail2ban создаёт собственные таблицы/цепочки nftables. Скрипт их не сбрасывает
+и не перезаписывает: `banaction = nftables` работает независимо от
+`inet debian13_setup`.
+
+### Основные команды fail2ban
+
+```bash
+# Служба и список jail
+sudo systemctl status fail2ban --no-pager
+sudo fail2ban-client status
+
+# Статус SSH-jail: счётчики и список забаненных IP
+sudo fail2ban-client status sshd
+
+# Действующие лимиты
+sudo fail2ban-client get sshd bantime
+sudo fail2ban-client get sshd findtime
+sudo fail2ban-client get sshd maxretry
+
+# Какой порт настроен и какой порт реально слушает sshd
+sudo grep -E '^port[[:space:]]*=' /etc/fail2ban/jail.d/vpn-installer-ssh.conf
+sudo sshd -T | awk '$1=="port"{print $2}'
+
+# Проверить действующую конфигурацию jail (port, journalmatch и т. д.)
+sudo fail2ban-client -d | grep sshd | grep -E 'port|journalmatch'
+
+# Разбанить свой IP
+sudo fail2ban-client set sshd unbanip 203.0.113.10
+sudo fail2ban-client status sshd
+
+# Безопасно проверить бан на тестовом IP из TEST-NET-3
+sudo fail2ban-client set sshd banip 203.0.113.250
+sudo nft list ruleset | grep -E '203\.0\.113\.250|2323'
+sudo fail2ban-client set sshd unbanip 203.0.113.250
+
+# Применить изменения после правки jail-файла
+sudo systemctl restart fail2ban
+sudo fail2ban-client status sshd
+```
+
+Если fail2ban заблокировал ваш IP, подождите окончания `bantime` или
+разбаньте адрес из консоли VPS.
+
+## Повторный запуск и состояние
+
+- Состояние SSH: `/etc/ssh-hardening/state.env` (`ADMIN_USER`, `SSH_PORTS`,
+  `SSH_KEYS_ONLY`).
+- Состояние nftables: `/etc/ssh-hardening/firewall.env`
+  (`ALLOWED_TCP_PORTS`, `ALLOWED_UDP_PORTS`).
+- Бэкапы конфигурации SSH: `/root/ssh-hardening-backups/ssh-*`.
+- Бэкапы hostname/hosts: `/root/ssh-hardening-backups/hostname-*`.
+- Бэкап прежнего `/etc/nftables.conf`: `/root/ssh-hardening-backups/nftables-*`.
+- Бэкапы старых источников apt Incus: `/root/ssh-hardening-backups/incus-apt-*`.
+- Повторный запуск не меняет пароль существующего администратора и
+  перепроверяет порты/root/fail2ban.
+- `PS1` и записи `/etc/fstab` не дублируются.
+- Пакеты проверяются через `apt-get`, `vm.swappiness` обновляется.
+
+## Проверка
+
+```bash
+sudo bash debian13-server-setup.sh --list
+sudo bash debian13-server-setup.sh --dry-run
+sudo nft list table inet debian13_setup
+sudo nft list table inet incus
+sudo sshd -T | grep -E '^(port|permitrootlogin|passwordauthentication|allowtcpforwarding) '
+sudo fail2ban-client status sshd
+systemctl is-active ssh fail2ban
+systemctl is-enabled nftables
+# если устанавливался Incus:
+systemctl is-active incus
+```
+
+`--dry-run` создаёт временный каталог `/tmp/ssh-hardening-dryrun.XXXXXX`,
+показывает план, не запускает `apt-get upgrade` и не применяет изменения.
+
+## Файлы
+
+- [`debian13-server-setup.sh`](./debian13-server-setup.sh) — этот скрипт.
+- [`README.md`](./README.md) — эта документация.
+- [`LICENSE`](./LICENSE) — лицензия MIT.
+
+## Лицензия
+
+Проект распространяется по лицензии [MIT](./LICENSE).

@@ -1,0 +1,16 @@
+# Temporary, backup and log files
+*.log
+*.tmp
+*.bak
+*.swp
+*~
+
+# Secrets and local environment
+.env
+.env.*
+
+# Editors and operating systems
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

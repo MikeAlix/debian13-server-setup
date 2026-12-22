@@ -1,0 +1,2352 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  Базовая настройка сервера Debian 13 (trixie), nftables и SSH hardening
+#
+#  Базовая часть:
+#    - apt-get update и apt-get upgrade -y для установленных пакетов;
+#    - базовые пакеты и утилиты: mc, nano, htop, net-tools, nftables и др.;
+#    - цветной prompt (PS1) в конец .bashrc;
+#    - vm.swappiness = 1 через /etc/sysctl.d/99-swappiness.conf.
+#    - интерактивное создание /swapfile (размер в ГБ) и запись в /etc/fstab.
+#    - unattended-upgrades (security), NTP, sysctl security/network tuning
+#      и BBR (если поддерживается ядром).
+#    - nftables: собственная таблица inet debian13_setup, входящий default
+#      drop; таблица Incus inet incus не изменяется;
+#    - по желанию — установка Incus LTS 7.0 из репозитория Zabbly и btrfs-progs.
+#  SSH часть (по умолчанию):
+#    - sudo-пользователь, отключение root-логина, один SSH-порт (текущий),
+#      fail2ban.
+#  Не трогает VPN-протоколы и клиентские файлы.
+#
+#  Примеры:
+#    bash debian13-server-setup.sh                         # база + SSH-hardening
+#    bash debian13-server-setup.sh --base-only             # только база
+#    bash debian13-server-setup.sh --base-only --swap-size 2 --yes  # swapfile 2G
+#    bash debian13-server-setup.sh --ssh-only              # только SSH-hardening
+#    bash debian13-server-setup.sh --ssh-ports "2222"
+#    bash debian13-server-setup.sh --admin-user myadmin --admin-pubkey "ssh-ed25519 AAAA..."
+#    bash debian13-server-setup.sh --incus                 # установить Incus LTS 7.0
+#    bash debian13-server-setup.sh --allow-tcp "443,8443"
+#    bash debian13-server-setup.sh --list
+#    bash debian13-server-setup.sh --dry-run
+# =============================================================================
+
+set -Eeuo pipefail
+umask 077
+
+SCRIPT_VERSION="3.0.6"
+
+if [[ -t 1 ]]; then
+  C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'
+  C_BLUE=$'\e[34m'; C_BOLD=$'\e[1m'; C_RESET=$'\e[0m'
+else
+  C_RED=""; C_GREEN=""; C_YELLOW=""; C_BLUE=""; C_BOLD=""; C_RESET=""
+fi
+
+info() { printf '%s[*]%s %s\n' "$C_BLUE" "$C_RESET" "$*"; }
+ok()   { printf '%s[+]%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
+warn() { printf '%s[!]%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
+die()  { printf '%s[x]%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; exit 1; }
+
+# ------------------------------ параметры запуска -----------------------------
+SSH_PORTS_ARG=""
+ADMIN_USER_ARG=""
+SSH_KEYS_ONLY_CLI=""
+ASSUME_YES=0
+ALLOW_UNVERIFIED_SSH=0
+SKIP_LOCALE_CONFIG=0
+DRY_RUN=0
+DRY_RUN_DIR=""
+LIST_ONLY=0
+MANAGE_FIREWALL=1
+FAIL2BAN=1
+SSH_HARDENING=1
+BASE_SETUP=1
+SWAPPINESS="${SWAPPINESS:-1}"
+SWAPPINESS_ARG=""
+SWAP_SIZE_ARG=""
+SWAP_DEFAULT_GB=2
+NO_SWAP=0
+SWAPFILE="/swapfile"
+AUTO_UPDATES=1
+TUNING=1
+BASE_ONLY=0
+SSH_ONLY=0
+INCUS_INSTALL=0
+INCUS_ARG=""
+ALLOW_TCP_PORTS_ARG=""
+ALLOW_UDP_PORTS_ARG=""
+ALLOWED_TCP_PORTS=""
+ALLOWED_UDP_PORTS=""
+FIREWALL_STATE_LOADED=0
+INCUS_BRIDGE_NAMES=()
+
+# ------------------------------ пути -----------------------------------------
+STATE_DIR="/etc/ssh-hardening"
+STATE_FILE="${STATE_DIR}/state.env"
+FIREWALL_STATE_FILE="${STATE_DIR}/firewall.env"
+BACKUP_DIR="/root/ssh-hardening-backups"
+SSH_BACKUP_DIR=""
+SSH_CONFIG_DIR="/etc/ssh/sshd_config.d"
+SSH_HARDENING_CONF="${SSH_CONFIG_DIR}/00-vpn-installer-hardening.conf"
+SSH_FORWARDING_CONF="${SSH_CONFIG_DIR}/00-vpn-installer-forwarding.conf"
+SSH_PORTS_CONF="${SSH_CONFIG_DIR}/10-vpn-installer-ports.conf"
+LEGACY_SSH_MANAGED_CONFS=(
+  "${SSH_CONFIG_DIR}/50-vpn-installer-hardening.conf"
+  "${SSH_CONFIG_DIR}/99-vpn-installer.conf"
+)
+NFT_CONFIG="/etc/nftables.conf"
+NFT_TABLE_FAMILY="inet"
+NFT_TABLE_NAME="debian13_setup"
+NFT_TABLE="${NFT_TABLE_FAMILY} ${NFT_TABLE_NAME}"
+
+# ------------------------------ значения по умолчанию ------------------------
+ADMIN_USER="debianuser"
+ADMIN_PASSWORD=""
+ADMIN_PUBKEY=""
+ADMIN_PASSWORD_SET=0
+ADMIN_PASSWORD_GENERATED=0
+SSH_PORTS=""
+SSH_KEYS_ONLY=0
+
+usage() {
+  cat <<'EOF'
+Базовая настройка сервера Debian 13, nftables и SSH hardening
+
+Использование:
+  bash debian13-server-setup.sh [опции]
+
+Опции:
+  --base-only             Только базовая настройка: пакеты (mc, nano, htop,
+                          net-tools и др.), PS1 в .bashrc, vm.swappiness,
+                          swap, nftables. Без SSH-hardening
+  --no-ssh-hardening      Синоним --base-only
+  --ssh-only              Только SSH-hardening и nftables (без базовых
+                          пакетов/prompt/swap)
+  --swappiness <0..100>   Значение vm.swappiness (0..100; по умолчанию: 1;
+                          без флага — интерактивный вопрос)
+  --swap-size <GB>        Создать /swapfile указанного размера (1..128 ГБ)
+                          без интерактивного вопроса (для автоматизации)
+  --no-swap               Не создавать swapfile
+  --no-auto-updates       Не включать автоматические security-обновления
+  --no-tuning             Не применять sysctl/BBR-тюнинг сети и ядра
+  --no-locale-config      Не запускать интерактивные dpkg-reconfigure locales/tzdata
+  --ssh-ports <list>      SSH-порты через пробел/запятую (явно заданный список
+                          заменяет порт; без флага берётся значение из state.env,
+                          на чистом сервере — текущий порт sshd)
+  --admin-user <name>     Имя sudo-пользователя (по умолчанию: debianuser)
+  --admin-password <pass> Пароль sudo-пользователя (иначе спросит/сгенерирует)
+  --admin-pubkey <key>    Добавить публичный SSH-ключ администратору
+  --ssh-keys-only         Отключить парольный вход (нужен ключ у администратора)
+  --ssh-password-auth     Разрешить парольный вход (отменить --ssh-keys-only)
+  --allow-unverified-ssh  Разрешить отключение root-логина, даже если вход
+                          администратора нельзя проверить автоматически
+                          (нужно указать явно; -y его не заменяет)
+  --no-fail2ban           Не настраивать fail2ban
+  --fail2ban              Включить fail2ban (по умолчанию)
+  --incus                 Установить Incus LTS 7.0 из репозитория Zabbly
+                          (lts-7.0), btrfs-progs для btrfs storage pool и
+                          запустить incus.service без вопроса
+  --no-incus              Не устанавливать Incus и не задавать вопрос
+  --allow-tcp <ports>     Дополнительные входящие TCP-порты (через запятую или
+                          пробел); добавляются в сохраняемый список nftables
+  --allow-udp <ports>     Дополнительные входящие UDP-порты (через запятую или
+                          пробел); добавляются в сохраняемый список nftables
+  --no-firewall           Не настраивать nftables (не рекомендуется)
+  --dry-run               Показать план, ничего не меняя
+  --list                  Показать текущее состояние и выйти
+  -y, --yes               Отвечать "да" на подтверждения с ответом "да" по
+                          умолчанию (кроме отключения root-логина без проверки
+                          входа администратора; Incus без --incus не ставится)
+  -h, --help              Показать эту справку
+  --version               Показать версию
+
+Базовая часть (по умолчанию):
+  - apt-get update и apt-get upgrade -y для уже установленных пакетов
+    (неинтерактивно, NEEDRESTART_MODE=a); затем установка mc, nano, htop,
+    net-tools, nftables и других базовых пакетов;
+  - в конец /root/.bashrc (и .bashrc администратора, если он есть)
+    добавляется цветной PS1;
+  - /etc/sysctl.d/99-swappiness.conf с vm.swappiness = 1 и sysctl --system;
+  - интерактивно предлагается создать /swapfile (размер в ГБ, по умолчанию 2);
+    запись добавляется в /etc/fstab. В неинтерактивном режиме используйте
+    --swap-size <GB>; без него swapfile не создаётся;
+  - включаются unattended-upgrades (security), NTP (systemd-timesyncd) и
+    sysctl-тюнинг безопасности/сети (BBR — если поддерживается ядром);
+  - в интерактивном режиме предлагается установить Incus LTS 7.0 (по
+    умолчанию — нет). Для неинтерактивной установки используйте --incus;
+  - nftables: таблица inet debian13_setup с default deny на входящем трафике
+    (loopback, established/related, служебный ICMP/ICMPv6, DHCP-клиент, SSH и
+    явно разрешённые порты). Для мостов Incus разрешаются DHCP/DNS до хоста.
+    Правила Incus в таблице inet incus не изменяются и не сбрасываются;
+    forwarded-трафик Incus пропускается к его собственным правилам, остальной
+    transit-трафик через сервер отбрасывается.
+
+Важно:
+  - По умолчанию создаётся sudo-пользователь debianuser, root-логин по SSH
+    отключается. Скрипт оставляет один текущий SSH-порт (на чистом сервере 22).
+  - В интерактивном режиме скрипт спросит имя хоста для /etc/hostname, имя
+    администратора и предложит перенести SSH на другой порт.
+    При согласии старый порт 22 отключается только после успешной проверки
+    входа на новом порту; не забудьте открыть новый порт у провайдера.
+  - Явный --ssh-ports заменяет порт; без него берётся значение из state.env
+    (на чистом сервере — единственный текущий порт sshd).
+  - При переносе SSH nftables сначала разрешает и старый, и новый порт;
+    старый закрывается в правилах только после успешного входа на новом.
+  - При первом включении nftables сохраняются уже слушающие публичные TCP/UDP-
+    порты, чтобы не отключить работающие сервисы. Если мосты Incus уже есть,
+    автоматическое сохранение не выполняется: перечислите нужные порты через
+    --allow-tcp/--allow-udp.
+  - Пароль сгенерированного администратора сохраняется в
+    /etc/ssh-hardening/admin-credentials.txt (600).
+  - --incus устанавливает Incus 7.0.x LTS и btrfs-progs из официального
+    репозитория Zabbly (ключ и отпечаток проверяются скриптом). Администратор
+    добавляется в группы incus-admin и incus, если уже создан.
+  - В конце интерактивной базовой установки запускаются
+    dpkg-reconfigure locales и dpkg-reconfigure tzdata. При --yes,
+    --dry-run или отсутствии TTY они пропускаются.
+  - В самом конце скрипт напоминает, что для применения изменений нужна
+    перезагрузка сервера.
+EOF
+}
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --ssh-ports)     [[ $# -ge 2 ]] || die "--ssh-ports требует значение"; SSH_PORTS_ARG="$2"; shift 2 ;;
+      --ssh-ports=*)   SSH_PORTS_ARG="${1#*=}"; shift ;;
+      --admin-user)    [[ $# -ge 2 ]] || die "--admin-user требует значение"; ADMIN_USER_ARG="$2"; shift 2 ;;
+      --admin-user=*)  ADMIN_USER_ARG="${1#*=}"; shift ;;
+      --admin-password) [[ $# -ge 2 ]] || die "--admin-password требует значение"; ADMIN_PASSWORD="$2"; shift 2 ;;
+      --admin-password=*) ADMIN_PASSWORD="${1#*=}"; shift ;;
+      --admin-pubkey)  [[ $# -ge 2 ]] || die "--admin-pubkey требует значение"; ADMIN_PUBKEY="$2"; shift 2 ;;
+      --admin-pubkey=*) ADMIN_PUBKEY="${1#*=}"; shift ;;
+      --ssh-keys-only) SSH_KEYS_ONLY_CLI=1; shift ;;
+      --ssh-password-auth) SSH_KEYS_ONLY_CLI=0; shift ;;
+      --allow-unverified-ssh) ALLOW_UNVERIFIED_SSH=1; shift ;;
+      --base-only|--no-ssh-hardening) SSH_HARDENING=0; BASE_ONLY=1; shift ;;
+      --ssh-only) BASE_SETUP=0; SSH_ONLY=1; shift ;;
+      --swappiness) [[ $# -ge 2 ]] || die "--swappiness требует значение"; SWAPPINESS_ARG="$2"; shift 2 ;;
+      --swappiness=*) SWAPPINESS_ARG="${1#*=}"; shift ;;
+      --swap-size) [[ $# -ge 2 ]] || die "--swap-size требует значение (ГБ)"; SWAP_SIZE_ARG="$2"; shift 2 ;;
+      --swap-size=*) SWAP_SIZE_ARG="${1#*=}"; shift ;;
+      --no-swap) NO_SWAP=1; shift ;;
+      --no-auto-updates) AUTO_UPDATES=0; shift ;;
+      --no-tuning) TUNING=0; shift ;;
+      --no-locale-config) SKIP_LOCALE_CONFIG=1; shift ;;
+      --no-fail2ban)   FAIL2BAN=0; shift ;;
+      --fail2ban)      FAIL2BAN=1; shift ;;
+      --incus)         INCUS_ARG="1"; INCUS_INSTALL=1; shift ;;
+      --no-incus)      INCUS_ARG="0"; INCUS_INSTALL=0; shift ;;
+      --allow-tcp)     [[ $# -ge 2 ]] || die "--allow-tcp требует список портов"; ALLOW_TCP_PORTS_ARG="${ALLOW_TCP_PORTS_ARG:+${ALLOW_TCP_PORTS_ARG} }$2"; shift 2 ;;
+      --allow-tcp=*)   ALLOW_TCP_PORTS_ARG="${ALLOW_TCP_PORTS_ARG:+${ALLOW_TCP_PORTS_ARG} }${1#*=}"; shift ;;
+      --allow-udp)     [[ $# -ge 2 ]] || die "--allow-udp требует список портов"; ALLOW_UDP_PORTS_ARG="${ALLOW_UDP_PORTS_ARG:+${ALLOW_UDP_PORTS_ARG} }$2"; shift 2 ;;
+      --allow-udp=*)   ALLOW_UDP_PORTS_ARG="${ALLOW_UDP_PORTS_ARG:+${ALLOW_UDP_PORTS_ARG} }${1#*=}"; shift ;;
+      --no-firewall)   MANAGE_FIREWALL=0; shift ;;
+      --dry-run)       DRY_RUN=1; shift ;;
+      --list|--status) LIST_ONLY=1; shift ;;
+      -y|--yes)        ASSUME_YES=1; shift ;;
+      -h|--help)       usage; exit 0 ;;
+      --version)       echo "debian13-server-setup ${SCRIPT_VERSION}"; exit 0 ;;
+      *)               die "Неизвестный аргумент: $1 (см. --help)" ;;
+    esac
+  done
+}
+
+apply_dry_run_paths() {
+  [[ "$DRY_RUN" == "1" ]] || return 0
+  local root
+  root=$(mktemp -d /tmp/ssh-hardening-dryrun.XXXXXX) \
+    || die "Не удалось создать временный каталог для dry-run"
+  DRY_RUN_DIR="$root"
+  chmod 700 "$root" 2>/dev/null || true
+  trap 'rm -rf "${DRY_RUN_DIR:-}"' EXIT
+  STATE_DIR="${root}/state"
+  STATE_FILE="${STATE_DIR}/state.env"
+  FIREWALL_STATE_FILE="${STATE_DIR}/firewall.env"
+  BACKUP_DIR="${root}/backups"
+  info "Dry-run: изоляция состояния во временном каталоге ${root} (0700)"
+}
+
+ask_yes_no() {
+  local prompt="$1" def="${2:-n}" ans=""
+  if [[ "$ASSUME_YES" == "1" ]]; then
+    [[ "$def" == "y" ]]
+    return
+  fi
+  if [[ ! -t 0 ]]; then
+    [[ "$def" == "y" ]]
+    return
+  fi
+  if [[ "$def" == "y" ]]; then
+    read -r -p "${prompt} [Y/n]: " ans || true
+    ans="${ans:-y}"
+  else
+    read -r -p "${prompt} [y/N]: " ans || true
+    ans="${ans:-n}"
+  fi
+  [[ "$ans" =~ ^[YyДд] ]]
+}
+
+prompt_hostname() {
+  [[ "$BASE_SETUP" == "1" ]] || return 0
+  [[ "$DRY_RUN" != "1" && "$ASSUME_YES" != "1" && -t 0 ]] || return 0
+  local current answer backup_dir tmp
+  current=$(tr -d '[:space:]' < /etc/hostname 2>/dev/null || true)
+  [[ -n "$current" ]] || current=$(hostname 2>/dev/null || echo "localhost")
+  current=$(printf '%s' "$current" | tr '[:upper:]' '[:lower:]')
+  while true; do
+    read -r -p "Имя хоста (/etc/hostname) [${current}]: " answer || true
+    answer="${answer:-$current}"
+    answer=$(printf '%s' "$answer" | tr '[:upper:]' '[:lower:]')
+    if [[ ${#answer} -le 253 && "$answer" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$ ]]; then
+      break
+    fi
+    warn "Некорректное имя хоста: ${answer}. Используйте латинские буквы, цифры, '-' и '.' (каждая метка до 63 символов)."
+  done
+  [[ "$answer" == "$current" ]] && return 0
+
+  backup_dir="${BACKUP_DIR}/hostname-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$backup_dir" || { warn "Не удалось создать ${backup_dir} — имя хоста не меняю"; return 1; }
+  cp -a /etc/hostname "${backup_dir}/hostname" 2>/dev/null || true
+  cp -a /etc/hosts "${backup_dir}/hosts" 2>/dev/null || true
+
+  if command -v hostnamectl >/dev/null 2>&1; then
+    if ! hostnamectl set-hostname "$answer"; then
+      warn "hostnamectl set-hostname завершился с ошибкой — имя хоста не изменено"
+      return 1
+    fi
+  else
+    printf '%s\n' "$answer" > /etc/hostname || { warn "Не удалось записать /etc/hostname"; return 1; }
+    hostname "$answer" || { warn "Не удалось применить имя хоста"; return 1; }
+  fi
+
+  # Обновляем первую запись 127.0.1.1 в /etc/hosts, чтобы sudo и локальные
+  # сервисы не ругались на неразрешимое новое имя хоста.
+  if grep -qE '^[[:space:]]*127\.0\.1\.1[[:space:]]' /etc/hosts; then
+    tmp=$(mktemp /etc/.hosts.XXXXXX) || { warn "Не удалось создать временный /etc/hosts"; return 0; }
+    chmod 644 "$tmp" 2>/dev/null || true
+    if awk -v new="$answer" '
+      /^[[:space:]]*127\.0\.1\.1[[:space:]]/ && !done {
+        if (NF >= 2) { $2 = new } else { $0 = $0 " " new }
+        done = 1
+      }
+      { print }
+    ' /etc/hosts > "$tmp"; then
+      mv -f "$tmp" /etc/hosts || warn "Не удалось обновить /etc/hosts"
+    fi
+    rm -f "$tmp"
+  else
+    printf '\n127.0.1.1 %s\n' "$answer" >> /etc/hosts || warn "Не удалось добавить имя хоста в /etc/hosts"
+  fi
+  ok "Имя хоста изменено: ${answer} (бэкап: ${backup_dir})"
+}
+
+prompt_admin_username() {
+  [[ "$SSH_HARDENING" == "1" ]] || return 0
+  [[ "$DRY_RUN" != "1" && -z "$ADMIN_USER_ARG" && "$ASSUME_YES" != "1" && -t 0 ]] || return 0
+  local default_user="${ADMIN_USER:-debianuser}" answer
+  while true; do
+    read -r -p "Имя администратора [${default_user}]: " answer || true
+    answer="${answer:-$default_user}"
+    if [[ "$answer" =~ ^[a-z_][a-z0-9_-]{0,31}$ && "$answer" != "root" ]]; then
+      if [[ "$answer" != "$default_user" ]]; then
+        info "Администратор: ${answer}."
+      fi
+      ADMIN_USER="$answer"
+      return 0
+    fi
+    warn "Некорректное имя. Допустимы строчные латинские буквы, цифры, '_' и '-', не root."
+  done
+}
+
+prompt_ssh_port_move() {
+  [[ "$SSH_HARDENING" == "1" ]] || return 0
+  [[ "$DRY_RUN" != "1" && -z "$SSH_PORTS_ARG" && "$ASSUME_YES" != "1" && -t 0 ]] || return 0
+  local current_ports p
+  current_ports=$(ssh_ports | tr '\n' ' ' | sed 's/ $//')
+  [[ " $current_ports " == *" 22 "* ]] || return 0
+  if [[ -n "$SSH_PORTS" && " ${SSH_PORTS} " != *" 22 "* ]]; then return 0; fi
+
+  info "Текущие SSH-порты: ${current_ports}."
+  if ! ask_yes_no "Перенести SSH на другой порт и отключить 22 после проверки входа?" "n"; then
+    return 0
+  fi
+  while true; do
+    read -r -p "Новый SSH-порт (1..65535, не 22) [2222]: " p || true
+    p="${p:-2222}"
+    [[ "$p" =~ ^[0-9]{1,5}$ ]] || { warn "Некорректный порт: ${p}"; continue; }
+    p=$((10#$p))
+    if (( p < 1 || p > 65535 || p == 22 )); then
+      warn "Порт должен быть в диапазоне 1..65535 и не равен 22."
+      continue
+    fi
+    if [[ " ${current_ports} " != *" ${p} "* ]] && tcp_or_udp_port_listening "$p"; then
+      warn "TCP-порт ${p} уже занят другим сервисом. Укажите свободный порт."
+      continue
+    fi
+    SSH_PORTS="$p"
+    ok "После проверки входа SSH останется только на порту ${p}; порт 22 будет отключён."
+    warn "Заранее откройте TCP ${p} в firewall/security group провайдера. nftables разрешит новый порт автоматически."
+    return 0
+  done
+}
+
+prompt_incus_install() {
+  [[ "$BASE_SETUP" == "1" ]] || return 0
+  [[ -n "$INCUS_ARG" ]] && return 0
+  [[ "$DRY_RUN" != "1" && "$ASSUME_YES" != "1" && -t 0 ]] || return 0
+  if ask_yes_no "Установить Incus LTS 7.0 (контейнеры и виртуальные машины)?" "n"; then
+    INCUS_INSTALL=1
+  else
+    INCUS_INSTALL=0
+  fi
+}
+
+check_root() {
+  [[ "$EUID" -eq 0 ]] || die "Запустите скрипт от root (sudo bash $0)."
+}
+
+check_os() {
+  [[ -r /etc/os-release ]] || die "Не удалось определить ОС."
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  if [[ "${ID:-}" != "debian" ]]; then
+    warn "Скрипт рассчитан на Debian 13; обнаружено: ${PRETTY_NAME:-unknown}. Продолжаю."
+  elif [[ "${VERSION_ID:-}" != "13" ]]; then
+    warn "Обнаружен Debian ${VERSION_ID:-?}, скрипт проверялся на Debian 13. Продолжаю."
+  fi
+}
+
+service_active() {
+  [[ "$(systemctl is-active "$1" 2>/dev/null || true)" == "active" ]]
+}
+
+ssh_ports() {
+  local p
+  p=$(sshd -T 2>/dev/null | awk '$1=="port"{print $2}' | sort -nu || true)
+  if [[ -n "$p" ]]; then
+    printf '%s\n' "$p"
+  else
+    printf '22\n'
+  fi
+}
+
+ssh_root_login_disabled() {
+  local v
+  v=$(sshd -T 2>/dev/null | awk '$1=="permitrootlogin"{print $2; exit}' || true)
+  case "$v" in
+    no|prohibit-password|without-password) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+load_state() {
+  # Явно заданный пароль администратора подразумевает парольный вход, если в
+  # этом же запуске не запрошен --ssh-keys-only. Это лечит «залипший» state
+  # SSH_KEYS_ONLY=1 после предыдущего эксперимента с ключами.
+  if [[ -n "$ADMIN_PASSWORD" && -z "$SSH_KEYS_ONLY_CLI" ]]; then
+    SSH_KEYS_ONLY_CLI=0
+  fi
+  if [[ -f "$STATE_FILE" ]]; then
+    # shellcheck disable=SC1090
+    . "$STATE_FILE"
+  elif [[ "$DRY_RUN" == "1" && -f /etc/ssh-hardening/state.env ]]; then
+    # В dry-run читаем реальный state (только на чтение) чтобы план соответствовал системе.
+    # shellcheck disable=SC1091
+    . /etc/ssh-hardening/state.env
+  fi
+  ADMIN_USER="${ADMIN_USER:-debianuser}"
+  SSH_PORTS="${SSH_PORTS:-}"
+  SSH_KEYS_ONLY="${SSH_KEYS_ONLY:-0}"
+  if [[ -n "$ADMIN_USER_ARG" ]]; then ADMIN_USER="$ADMIN_USER_ARG"; fi
+  if [[ -n "$SSH_KEYS_ONLY_CLI" ]]; then SSH_KEYS_ONLY="$SSH_KEYS_ONLY_CLI"; fi
+  if [[ -n "$SSH_PORTS_ARG" ]]; then
+    # Явный --ssh-ports полностью заменяет список портов.
+    SSH_PORTS="$SSH_PORTS_ARG"
+  else
+    # Без --ssh-ports сохраняем текущий эффективный порт sshd (или порт из state,
+    # если текущий порт не определён); на чистом сервере остаётся один порт (22).
+    local current_ports
+    current_ports=$(ssh_ports | tr '\n' ' ' || true)
+    if [[ -n "$SSH_PORTS" ]]; then
+      SSH_PORTS="${SSH_PORTS} ${current_ports}"
+    else
+      SSH_PORTS="${current_ports:-22}"
+    fi
+  fi
+  # Валидируем и убираем дубликаты до любых изменений конфигурации.
+  SSH_PORTS=$(normalize_ssh_ports "$SSH_PORTS" | tr '\n' ' ' | sed 's/ $//')
+}
+
+save_state() {
+  mkdir -p "$STATE_DIR"
+  chmod 700 "$STATE_DIR" 2>/dev/null || true
+  local tmp
+  tmp=$(mktemp "${STATE_DIR}/.state.XXXXXX")
+  {
+    printf 'ADMIN_USER=%q\n' "$ADMIN_USER"
+    printf 'SSH_PORTS=%q\n' "$SSH_PORTS"
+    printf 'SSH_KEYS_ONLY=%q\n' "$SSH_KEYS_ONLY"
+  } > "$tmp"
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$STATE_FILE"
+}
+
+install_base_packages() {
+  if [[ "$DRY_RUN" == "1" ]]; then return 0; fi
+  export DEBIAN_FRONTEND=noninteractive
+  info "Обновление списков и установленных пакетов (apt-get update && apt-get upgrade)..."
+  apt-get update -y >/dev/null 2>&1 || die "apt-get update не удался"
+  NEEDRESTART_MODE=a apt-get upgrade -y \
+    -o Dpkg::Options::="--force-confdef" \
+    -o Dpkg::Options::="--force-confold" >/dev/null 2>&1 \
+    || die "apt-get upgrade завершился с ошибкой"
+  ok "Установленные пакеты обновлены (apt-get upgrade)"
+
+  info "Установка базовых пакетов и утилит..."
+  local -a pkgs=(openssh-server openssh-client sudo iproute2 net-tools nftables ca-certificates curl openssl util-linux)
+  if [[ "$BASE_SETUP" == "1" ]]; then
+    pkgs+=(mc nano htop systemd-timesyncd locales tzdata)
+    if [[ "$AUTO_UPDATES" == "1" ]]; then
+      pkgs+=(unattended-upgrades)
+    fi
+  fi
+  if [[ "$FAIL2BAN" == "1" && "$SSH_HARDENING" == "1" ]]; then
+    pkgs+=(fail2ban python3-systemd)
+  fi
+  apt-get install -y --no-install-recommends "${pkgs[@]}" >/dev/null 2>&1 \
+    || die "Не удалось установить пакеты"
+  ok "Пакеты установлены"
+}
+
+# ------------------------------ Incus (опционально) ---------------------------
+install_incus() {
+  [[ "$INCUS_INSTALL" == "1" ]] || return 0
+  if [[ "$DRY_RUN" == "1" ]]; then
+    ok "Incus dry-run: ключ Zabbly (отпечаток 4EFC 5906 96CB 15B8 7C73 A3AD 82CC 8797 C838 DCFD), репозиторий lts-7.0, пакеты incus и btrfs-progs, запуск incus.service"
+    return 0
+  fi
+
+  info "Установка Incus LTS 7.0 из репозитория Zabbly..."
+  export DEBIAN_FRONTEND=noninteractive
+  local expected_fpr="4EFC590696CB15B87C73A3AD82CC8797C838DCFD"
+  local key_tmp key_fpr gnupg_home keyring_dir repo_file repo_tmp
+  local codename arch f repo_backup_dir="" incus_ver ready=0 existing_ver="" api_info=""
+  local incus_group group_ok=0
+
+  if command -v incus >/dev/null 2>&1; then
+    existing_ver=$(timeout 5 incus --version 2>/dev/null | head -n1 || true)
+    if [[ -n "$existing_ver" && ! "$existing_ver" =~ ^(6\.|7\.0(\.|$)) ]]; then
+      warn "Incus: обнаружена версия ${existing_ver}. Автоматически переключать её на LTS 7.0 с возможным даунгрейдом не буду — обновите Incus вручную."
+      return 1
+    fi
+  fi
+
+  if ! command -v gpg >/dev/null 2>&1; then
+    info "Incus: установка gnupg для проверки ключа репозитория..."
+    apt-get update -y >/dev/null 2>&1 || { warn "Incus: apt-get update не удался"; return 1; }
+    apt-get install -y --no-install-recommends gnupg >/dev/null 2>&1 \
+      || { warn "Incus: не удалось установить gnupg"; return 1; }
+  fi
+
+  key_tmp=$(mktemp /tmp/zabbly-key.XXXXXX) || { warn "Incus: не удалось создать временный файл ключа"; return 1; }
+  if ! curl -fsSL --proto '=https' --tlsv1.2 https://pkgs.zabbly.com/key.asc -o "$key_tmp"; then
+    rm -f "$key_tmp"
+    warn "Incus: не удалось загрузить ключ https://pkgs.zabbly.com/key.asc"
+    return 1
+  fi
+  gnupg_home=$(mktemp -d /tmp/zabbly-gnupg.XXXXXX) || { rm -f "$key_tmp"; return 1; }
+  key_fpr=$(GNUPGHOME="$gnupg_home" gpg --batch --show-keys --with-colons "$key_tmp" 2>/dev/null \
+    | awk -F: '$1=="fpr" {print toupper($10); exit}' || true)
+  rm -rf "$gnupg_home"
+  if [[ "$key_fpr" != "$expected_fpr" ]]; then
+    rm -f "$key_tmp"
+    warn "Incus: отпечаток ключа Zabbly не совпадает (получено: ${key_fpr:-пусто}, ожидалось: ${expected_fpr}) — репозиторий не добавляю"
+    return 1
+  fi
+  keyring_dir="/etc/apt/keyrings"
+  install -d -m 755 "$keyring_dir" || { rm -f "$key_tmp"; return 1; }
+  install -m 644 "$key_tmp" "${keyring_dir}/zabbly.asc" || { rm -f "$key_tmp"; return 1; }
+  rm -f "$key_tmp"
+
+  # shellcheck disable=SC1091
+  codename=$(. /etc/os-release 2>/dev/null; printf '%s' "${VERSION_CODENAME:-}")
+  arch=$(dpkg --print-architecture 2>/dev/null || true)
+  if [[ ! "$codename" =~ ^[a-z0-9]+$ || ! "$arch" =~ ^[a-z0-9]+$ ]]; then
+    warn "Incus: не удалось определить codename Debian или архитектуру (codename='${codename}', arch='${arch}')"
+    return 1
+  fi
+
+  repo_file="/etc/apt/sources.list.d/zabbly-incus-lts-7.0.sources"
+  # Другие ветки Zabbly (lts-6.0, stable, daily) не должны подменять LTS 7.0.
+  for f in /etc/apt/sources.list.d/zabbly-incus-*.sources /etc/apt/sources.list.d/zabbly-incus-*.list; do
+    [[ -f "$f" && "$f" != "$repo_file" ]] || continue
+    if [[ -z "$repo_backup_dir" ]]; then
+      if ! mkdir -p "$BACKUP_DIR" || ! repo_backup_dir=$(mktemp -d "${BACKUP_DIR}/incus-apt-XXXXXX"); then
+        warn "Incus: не удалось создать каталог резервной копии для старых источников apt"
+        return 1
+      fi
+    fi
+    if ! mv -f "$f" "${repo_backup_dir}/$(basename "$f")"; then
+      warn "Incus: не удалось убрать старый источник ${f}"
+      return 1
+    fi
+    info "Incus: старый источник $(basename "$f") перемещён в ${repo_backup_dir}"
+  done
+
+  repo_tmp=$(mktemp /etc/apt/sources.list.d/.zabbly-incus.XXXXXX) || { warn "Incus: не удалось создать временный файл источника apt"; return 1; }
+  if ! cat > "$repo_tmp" <<EOF
+Enabled: yes
+Types: deb
+URIs: https://pkgs.zabbly.com/incus/lts-7.0
+Suites: ${codename}
+Components: main
+Architectures: ${arch}
+Signed-By: /etc/apt/keyrings/zabbly.asc
+EOF
+  then
+    rm -f "$repo_tmp"
+    warn "Incus: не удалось записать источник apt"
+    return 1
+  fi
+  chmod 644 "$repo_tmp"
+  mv -f "$repo_tmp" "$repo_file" || { rm -f "$repo_tmp"; warn "Incus: не удалось установить ${repo_file}"; return 1; }
+
+  if ! apt-get update -y >/dev/null 2>&1; then
+    warn "Incus: apt-get update с репозиторием Zabbly завершился с ошибкой"
+    return 1
+  fi
+  if ! apt-get install -y incus btrfs-progs; then
+    warn "Incus: apt-get install incus btrfs-progs завершился с ошибкой"
+    return 1
+  fi
+
+  incus_ver=$(incus --version 2>/dev/null | head -n1 || true)
+  if [[ ! "$incus_ver" =~ ^7\.0(\.|$) ]]; then
+    warn "Incus: установленная версия '${incus_ver:-неизвестно}' не принадлежит ветке 7.0 LTS"
+    return 1
+  fi
+  if ! command -v btrfs >/dev/null 2>&1 || ! command -v mkfs.btrfs >/dev/null 2>&1; then
+    warn "Incus: btrfs-progs установлен, но утилиты btrfs/mkfs.btrfs не найдены — btrfs storage pool может быть недоступен"
+    return 1
+  fi
+
+  for incus_group in incus-admin incus; do
+    if ! getent group "$incus_group" >/dev/null 2>&1; then
+      groupadd --system "$incus_group" || { warn "Incus: не удалось создать группу ${incus_group}"; return 1; }
+    fi
+  done
+  systemctl enable incus.socket incus.service >/dev/null 2>&1 \
+    || warn "Incus: не удалось включить incus.socket/incus.service в автозагрузку"
+  info "Incus: перезапуск incus.service для обновления списка storage-драйверов (btrfs-progs)..."
+  if ! systemctl start incus.socket >/dev/null 2>&1 || ! systemctl restart incus.service; then
+    warn "Incus: не удалось запустить/перезапустить incus.service"
+    journalctl -u incus -n 30 --no-pager 2>/dev/null || true
+    return 1
+  fi
+  systemctl enable --now incus-user.socket >/dev/null 2>&1 || true
+  for _ in 1 2 3 4 5; do
+    if service_active incus && timeout 5 incus version >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$ready" != "1" ]]; then
+    warn "Incus установлен, но демон пока не отвечает — проверьте: systemctl status incus; journalctl -u incus -n 50"
+    return 1
+  fi
+  api_info=$(timeout 5 incus query /1.0 2>/dev/null || true)
+  if [[ -n "$api_info" ]] && ! grep -Eq '"name"[[:space:]]*:[[:space:]]*"btrfs"' <<< "$api_info"; then
+    warn "Incus: драйвер btrfs не отображается в списке доступных — проверьте: btrfs version; journalctl -u incus -n 50 --no-pager"
+  fi
+
+  if id "$ADMIN_USER" >/dev/null 2>&1; then
+    group_ok=1
+    if usermod -aG incus-admin "$ADMIN_USER"; then
+      :
+    else
+      warn "Incus: не удалось добавить ${ADMIN_USER} в группу incus-admin"
+      group_ok=0
+    fi
+    if usermod -aG incus "$ADMIN_USER"; then
+      :
+    else
+      warn "Incus: не удалось добавить ${ADMIN_USER} в группу incus"
+      group_ok=0
+    fi
+    if [[ "$group_ok" == "1" ]]; then
+      ok "Incus: ${ADMIN_USER} добавлен в группы incus-admin и incus (нужен новый вход)"
+    fi
+  else
+    info "Incus: пользователь ${ADMIN_USER} ещё не создан — добавьте его в группы incus-admin и incus вручную при необходимости"
+  fi
+  ok "Incus LTS ${incus_ver} установлен и запущен; btrfs-progs установлен (репозиторий lts-7.0)"
+  return 0
+}
+
+# ------------------------------ базовая настройка ----------------------------
+PS1_LINE='PS1="\[\033[1;33;1;32m\]\u@\h:\[\033[1;31m\]\w$ \[\033[0m\]\[\033[0m\]"'
+
+add_ps1_to_bashrc() {
+  local target_user="$1" home_dir rc
+  home_dir=$(getent passwd "$target_user" | cut -d: -f6 || true)
+  if [[ -z "$home_dir" || ! -d "$home_dir" ]]; then return 0; fi
+  rc="${home_dir}/.bashrc"
+  if [[ ! -f "$rc" ]]; then
+    touch "$rc"
+    chown "${target_user}:${target_user}" "$rc" 2>/dev/null || true
+    chmod 644 "$rc" 2>/dev/null || true
+  fi
+  if grep -qxF "$PS1_LINE" "$rc" 2>/dev/null; then
+    return 0
+  fi
+  printf '\n%s\n' "$PS1_LINE" >> "$rc"
+  chown "${target_user}:${target_user}" "$rc" 2>/dev/null || true
+}
+
+configure_terminal_prompt() {
+  if [[ "$BASE_SETUP" != "1" ]]; then return 0; fi
+  if [[ "$DRY_RUN" == "1" ]]; then
+    ok "Prompt dry-run: добавление цветного PS1 в .bashrc (root и ${ADMIN_USER})"
+    return 0
+  fi
+  add_ps1_to_bashrc root
+  if id "$ADMIN_USER" >/dev/null 2>&1; then
+    add_ps1_to_bashrc "$ADMIN_USER"
+  fi
+  if [[ -f /etc/skel/.bashrc ]] && ! grep -qxF "$PS1_LINE" /etc/skel/.bashrc 2>/dev/null; then
+    printf '\n%s\n' "$PS1_LINE" >> /etc/skel/.bashrc
+  fi
+  ok "Терминал раскрашен (PS1 добавлен в .bashrc)"
+}
+
+configure_swappiness() {
+  if [[ "$BASE_SETUP" != "1" ]]; then return 0; fi
+  local val="${SWAPPINESS}" answer=""
+  if [[ -n "$SWAPPINESS_ARG" ]]; then
+    val="$SWAPPINESS_ARG"
+  elif [[ "$DRY_RUN" != "1" && "$ASSUME_YES" != "1" && -t 0 ]]; then
+    while true; do
+      read -r -p "vm.swappiness (0..100) [${SWAPPINESS}]: " answer || true
+      answer="${answer:-$SWAPPINESS}"
+      if [[ "$answer" =~ ^[0-9]+$ ]] && (( answer >= 0 && answer <= 100 )); then
+        val="$answer"
+        break
+      fi
+      warn "Введите целое число от 0 до 100."
+    done
+  fi
+  if [[ ! "$val" =~ ^[0-9]+$ ]] || (( val < 0 || val > 100 )); then
+    die "Некорректное значение --swappiness: ${val} (ожидается 0..100)"
+  fi
+  SWAPPINESS="$val"
+  if [[ "$DRY_RUN" == "1" ]]; then
+    if [[ -n "$SWAPPINESS_ARG" ]]; then
+      ok "Swappiness dry-run: vm.swappiness = ${SWAPPINESS} в /etc/sysctl.d/99-swappiness.conf"
+    else
+      ok "Swappiness dry-run: vm.swappiness = ${SWAPPINESS} (по умолчанию; интерактивный выбор или --swappiness)"
+    fi
+    return 0
+  fi
+  mkdir -p /etc/sysctl.d
+  tee /etc/sysctl.d/99-swappiness.conf >/dev/null <<EOF
+vm.swappiness = ${SWAPPINESS}
+EOF
+  chmod 644 /etc/sysctl.d/99-swappiness.conf
+  if sysctl --system >/dev/null 2>&1; then
+    ok "Swap: vm.swappiness = $(sysctl -n vm.swappiness 2>/dev/null || echo "$SWAPPINESS")"
+  else
+    sysctl -p /etc/sysctl.d/99-swappiness.conf >/dev/null 2>&1 \
+      || warn "Не удалось применить sysctl (возможно, контейнер без прав на /proc/sys)"
+  fi
+  if ! any_swap_active; then
+    info "Swap-раздел/файл сейчас не активен; vm.swappiness=${SWAPPINESS} начнёт действовать, если подключите swap."
+  fi
+}
+
+swapfile_active() {
+  swapon --show --noheadings 2>/dev/null | awk -v f="$SWAPFILE" '$1==f {found=1} END {exit(found ? 0 : 1)}'
+}
+
+any_swap_active() {
+  [[ -n "$(swapon --show --noheadings 2>/dev/null || true)" ]]
+}
+
+ensure_swap_in_fstab() {
+  if ! grep -qE '^[[:space:]]*/swapfile[[:space:]]' /etc/fstab; then
+    cp -a /etc/fstab "/etc/fstab.bak.$(date +%Y%m%d%H%M%S)" 2>/dev/null || true
+    printf '\n/swapfile   none    swap    sw    0   0\n' >> /etc/fstab \
+      || warn "fstab: не удалось добавить запись /swapfile"
+    ok "fstab: добавлена запись /swapfile"
+  fi
+}
+
+configure_swap() {
+  if [[ "$BASE_SETUP" != "1" ]]; then return 0; fi
+  if [[ "$NO_SWAP" == "1" ]]; then
+    info "Swap: создание swapfile отключено (--no-swap)"
+    return 0
+  fi
+
+  if [[ "$DRY_RUN" == "1" ]]; then
+    if swapfile_active; then
+      ok "Swap dry-run: ${SWAPFILE} уже активен"
+    elif [[ -n "$SWAP_SIZE_ARG" ]]; then
+      ok "Swap dry-run: создать ${SWAPFILE} ${SWAP_SIZE_ARG}G, mkswap/swapon, запись в /etc/fstab"
+    else
+      ok "Swap dry-run: интерактивный выбор размера (или --swap-size <GB>); сейчас swap не активен"
+    fi
+    return 0
+  fi
+
+  if swapfile_active; then
+    info "Swap: ${SWAPFILE} уже активен ($(swapon --show --noheadings 2>/dev/null | awk -v f="$SWAPFILE" '$1==f {print $3}'))"
+    ensure_swap_in_fstab
+    return 0
+  fi
+
+  local size="" answer=""
+  if [[ -n "$SWAP_SIZE_ARG" ]]; then
+    size="$SWAP_SIZE_ARG"
+  else
+    if [[ ! -t 0 ]]; then
+      info "Swap: нет TTY для интерактивного выбора; используйте --swap-size <GB> (swapfile не создан)"
+      return 0
+    fi
+    if any_swap_active; then
+      if ! ask_yes_no "Swap уже активен. Создать дополнительный ${SWAPFILE}?" "n"; then
+        info "Swap: оставляю как есть"
+        return 0
+      fi
+    else
+      if ! ask_yes_no "Создать swapfile ${SWAPFILE}?" "y"; then
+        info "Swap: пропущено"
+        return 0
+      fi
+    fi
+    read -r -p "Размер swapfile в ГБ [${SWAP_DEFAULT_GB}]: " answer || true
+    answer="${answer:-$SWAP_DEFAULT_GB}"
+    size="$answer"
+  fi
+
+  if [[ ! "$size" =~ ^[0-9]+$ ]] || (( size < 1 || size > 128 )); then
+    die "Некорректный размер swap: ${size} (ожидается целое 1..128 ГБ)"
+  fi
+
+  if [[ -e "$SWAPFILE" ]]; then
+    if [[ -t 0 && -z "$SWAP_SIZE_ARG" ]]; then
+      if ! ask_yes_no "Файл ${SWAPFILE} уже существует и не активен. Пересоздать?" "n"; then
+        info "Swap: оставляю существующий ${SWAPFILE}"
+        return 0
+      fi
+    else
+      warn "Файл ${SWAPFILE} существует и не активен — пересоздаю (${size}G)"
+    fi
+    rm -f "$SWAPFILE"
+  fi
+
+  local need_kb=$(( size * 1024 * 1024 )) avail_kb
+  avail_kb=$(df -Pk / | awk 'NR==2 {print $4}' 2>/dev/null || echo 0)
+  if [[ "$avail_kb" =~ ^[0-9]+$ ]] && (( avail_kb < need_kb )); then
+    die "Недостаточно места для ${SWAPFILE} ${size}G (свободно ~$(( avail_kb / 1024 / 1024 ))G на /)"
+  fi
+
+  info "Создание ${SWAPFILE} (${size}G)..."
+  if ! fallocate -l "${size}G" "$SWAPFILE" 2>/dev/null; then
+    warn "fallocate не сработал — создаю файл через dd..."
+    dd if=/dev/zero of="$SWAPFILE" bs=1M count=$(( size * 1024 )) status=none \
+      || { rm -f "$SWAPFILE"; die "Не удалось создать ${SWAPFILE}"; }
+  fi
+  chmod 600 "$SWAPFILE"
+  ls -lh "$SWAPFILE"
+  if ! mkswap "$SWAPFILE" >/dev/null; then
+    rm -f "$SWAPFILE"
+    die "mkswap ${SWAPFILE} не удался"
+  fi
+  if ! swapon "$SWAPFILE"; then
+    rm -f "$SWAPFILE"
+    die "swapon ${SWAPFILE} не удался"
+  fi
+
+  if grep -qE '^[[:space:]]*/swapfile[[:space:]]' /etc/fstab; then
+    info "fstab: запись /swapfile уже есть"
+  else
+    ensure_swap_in_fstab
+  fi
+
+  swapon -s
+  ok "Swap активен: ${SWAPFILE} (${size}G)"
+}
+
+configure_sysctl_tuning() {
+  if [[ "$BASE_SETUP" != "1" || "$TUNING" != "1" ]]; then return 0; fi
+  local conf="/etc/sysctl.d/99-server-tuning.conf"
+  if [[ "$DRY_RUN" == "1" ]]; then
+    ok "Tuning dry-run: security/network sysctl + BBR (если доступен) в ${conf}"
+    return 0
+  fi
+
+  modprobe tcp_bbr 2>/dev/null || true
+  modprobe yama 2>/dev/null || true
+  local bbr=0 avail_cc
+  avail_cc=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)
+  if grep -qw bbr <<< "$avail_cc"; then
+    bbr=1
+  fi
+
+  mkdir -p /etc/sysctl.d
+  {
+    cat <<'EOF'
+# Managed by debian13-server-setup.sh
+# --- security ---
+kernel.dmesg_restrict = 1
+kernel.kptr_restrict = 2
+kernel.yama.ptrace_scope = 1
+fs.protected_hardlinks = 1
+fs.protected_symlinks = 1
+fs.protected_fifos = 2
+fs.protected_regular = 2
+net.ipv4.conf.all.rp_filter = 1
+net.ipv4.conf.default.rp_filter = 1
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv4.conf.default.accept_source_route = 0
+net.ipv4.tcp_syncookies = 1
+net.ipv6.conf.all.accept_redirects = 0
+net.ipv6.conf.default.accept_redirects = 0
+net.ipv6.conf.all.accept_source_route = 0
+net.ipv6.conf.default.accept_source_route = 0
+# --- network performance ---
+net.core.somaxconn = 4096
+net.ipv4.tcp_max_syn_backlog = 4096
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.ipv4.tcp_rmem = 4096 87380 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_fin_timeout = 15
+    # Не забираем в ephemeral-диапазон порты VPN/SSH/веб-сервисов (80, 443,
+    # 2124, 8444-8452): иначе после перезагрузки возможен конфликт bind.
+    net.ipv4.ip_local_port_range = 32768 60999
+EOF
+    if [[ "$bbr" == "1" ]]; then
+      cat <<'EOF'
+# --- BBR ---
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOF
+    fi
+  } > "$conf"
+  chmod 644 "$conf"
+
+  if [[ "$bbr" == "1" ]]; then
+    mkdir -p /etc/modules-load.d
+    printf 'tcp_bbr\n' > /etc/modules-load.d/tcp_bbr.conf
+    chmod 644 /etc/modules-load.d/tcp_bbr.conf
+  fi
+
+  if sysctl --system >/dev/null 2>&1; then
+    local cc
+    cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)
+    ok "Sysctl: security/network tuning применён (congestion: ${cc:-?}; BBR: $([[ "$bbr" == "1" ]] && echo yes || echo no))"
+  else
+    sysctl --system 2>&1 | tail -n 5 >&2 || true
+    warn "sysctl --system завершился с ошибками — проверьте ${conf}"
+  fi
+}
+
+configure_auto_updates() {
+  if [[ "$BASE_SETUP" != "1" || "$AUTO_UPDATES" != "1" ]]; then return 0; fi
+  if [[ "$DRY_RUN" == "1" ]]; then
+    ok "Auto-updates dry-run: unattended-upgrades + /etc/apt/apt.conf.d/20auto-upgrades"
+    return 0
+  fi
+  mkdir -p /etc/apt/apt.conf.d
+  cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Download-Upgradeable-Packages "1";
+APT::Periodic::AutocleanInterval "7";
+APT::Periodic::Unattended-Upgrade "1";
+EOF
+  chmod 644 /etc/apt/apt.conf.d/20auto-upgrades
+  systemctl enable --now unattended-upgrades >/dev/null 2>&1 || true
+  local timers
+  timers=$(systemctl list-timers --all --no-pager 2>/dev/null || true)
+  if grep -q 'apt-daily-upgrade.timer' <<< "$timers"; then
+    ok "Автообновления: unattended-upgrades включён (security-обновления)"
+  else
+    warn "Автообновления: unattended-upgrades установлен, но таймер apt-daily-upgrade.timer не найден"
+  fi
+}
+
+configure_ntp() {
+  if [[ "$BASE_SETUP" != "1" ]]; then return 0; fi
+  if [[ "$DRY_RUN" == "1" ]]; then
+    ok "NTP dry-run: systemd-timesyncd / timedatectl set-ntp true"
+    return 0
+  fi
+  if command -v timedatectl >/dev/null 2>&1; then
+    systemctl enable --now systemd-timesyncd >/dev/null 2>&1 || true
+    timedatectl set-ntp true >/dev/null 2>&1 || true
+    local ntp_sync
+    ntp_sync=$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)
+    if grep -qx yes <<< "$ntp_sync"; then
+      ok "NTP: синхронизация активна (systemd-timesyncd)"
+    else
+      info "NTP: systemd-timesyncd включён; синхронизация может занять время"
+    fi
+  else
+    warn "NTP: timedatectl не найден — пропускаю"
+  fi
+}
+
+# ------------------------------ nftables ------------------------------------
+normalize_port_list() {
+  local input="${1//,/ }" p n q dup
+  local -a out=()
+  for p in $input; do
+    if [[ ! "$p" =~ ^[0-9]{1,5}$ ]]; then
+      die "Некорректный порт: ${p} (ожидается 1..65535)"
+    fi
+    n=$((10#$p))
+    if (( n < 1 || n > 65535 )); then
+      die "Некорректный порт: ${p} (ожидается 1..65535)"
+    fi
+    dup=0
+    for q in "${out[@]:-}"; do
+      if [[ "$q" == "$n" ]]; then dup=1; break; fi
+    done
+    if [[ "$dup" == "0" ]]; then out+=("$n"); fi
+  done
+  if (( ${#out[@]} > 0 )); then
+    printf '%s\n' "${out[@]}" | sort -nu | tr '\n' ' ' | sed 's/ $//'
+  fi
+}
+
+nft_table_present() {
+  command -v nft >/dev/null 2>&1 \
+    && nft list table "$NFT_TABLE_FAMILY" "$NFT_TABLE_NAME" >/dev/null 2>&1
+}
+
+load_firewall_state() {
+  FIREWALL_STATE_LOADED=0
+  if [[ -f "$FIREWALL_STATE_FILE" ]]; then
+    # shellcheck disable=SC1090
+    . "$FIREWALL_STATE_FILE"
+    FIREWALL_STATE_LOADED=1
+  elif [[ "$DRY_RUN" == "1" && -f /etc/ssh-hardening/firewall.env ]]; then
+    # В dry-run читаем сохранённый список портов только на чтение.
+    # shellcheck disable=SC1091
+    . /etc/ssh-hardening/firewall.env
+    FIREWALL_STATE_LOADED=1
+  fi
+  ALLOWED_TCP_PORTS="${ALLOWED_TCP_PORTS:-}"
+  ALLOWED_UDP_PORTS="${ALLOWED_UDP_PORTS:-}"
+}
+
+save_firewall_state() {
+  mkdir -p "$STATE_DIR" || return 1
+  chmod 700 "$STATE_DIR" 2>/dev/null || true
+  local tmp
+  tmp=$(mktemp "${STATE_DIR}/.firewall.XXXXXX") || return 1
+  {
+    printf 'ALLOWED_TCP_PORTS=%q\n' "$ALLOWED_TCP_PORTS"
+    printf 'ALLOWED_UDP_PORTS=%q\n' "$ALLOWED_UDP_PORTS"
+  } > "$tmp" || { rm -f "$tmp"; return 1; }
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$FIREWALL_STATE_FILE"
+}
+
+# Возвращает в INCUS_BRIDGE_NAMES имена мостов Incus, не подходящие под
+# стандартную маску incusbr* (их нужно перечислить в правилах точно).
+# INCUS_BRIDGES_PRESENT=1 означает, что на хосте есть хотя бы один мост Incus.
+discover_incus_bridges() {
+  INCUS_BRIDGE_NAMES=()
+  INCUS_BRIDGES_PRESENT=0
+  local name type rest b candidate
+
+  if command -v incus >/dev/null 2>&1; then
+    while IFS=, read -r name type rest; do
+      [[ "$type" == "bridge" ]] || continue
+      [[ "$name" =~ ^[A-Za-z0-9_.:-]{1,15}$ ]] || continue
+      INCUS_BRIDGES_PRESENT=1
+      [[ "$name" == incusbr* ]] && continue
+      candidate=1
+      for b in "${INCUS_BRIDGE_NAMES[@]:-}"; do
+        if [[ "$b" == "$name" ]]; then candidate=0; break; fi
+      done
+      if [[ "$candidate" == "1" ]]; then INCUS_BRIDGE_NAMES+=("$name"); fi
+    done < <(timeout 5 incus network list --format csv -c n,t 2>/dev/null || true)
+  fi
+
+  if command -v ip >/dev/null 2>&1; then
+    while IFS= read -r name; do
+      [[ -n "$name" ]] || continue
+      INCUS_BRIDGES_PRESENT=1
+    done < <(ip -o link show type bridge 2>/dev/null | awk -F': ' '{print $2}' | sed 's/@.*//' | grep -E '^incusbr' || true)
+  fi
+}
+
+# При первом включении сохраняем уже работающие публичные сервисы, чтобы
+# default deny не отключил их. Текущие SSH-порты сюда не входят: они
+# разрешаются отдельно и не должны оставаться после переноса SSH.
+snapshot_public_listeners() {
+  command -v ss >/dev/null 2>&1 || {
+    warn "nftables: утилита ss недоступна — существующие слушающие порты не сохранены."
+    return 0
+  }
+  local listen_output rule port proto current_ssh
+  current_ssh=" $(ssh_ports | tr '\n' ' ' || true) "
+  if ! listen_output=$(ss -lntu 2>/dev/null); then
+    warn "nftables: не удалось получить список слушающих портов — сохраните нужные вручную через --allow-tcp/--allow-udp."
+    return 0
+  fi
+  while IFS= read -r rule; do
+    [[ -n "$rule" ]] || continue
+    port="${rule%/*}"
+    proto="${rule#*/}"
+    [[ "$port" =~ ^[0-9]+$ ]] || continue
+    if [[ "$proto" == "tcp" && "$current_ssh" == *" $port "* ]]; then continue; fi
+    if [[ "$proto" == "tcp" ]]; then
+      ALLOWED_TCP_PORTS="${ALLOWED_TCP_PORTS:+${ALLOWED_TCP_PORTS} }${port}"
+    elif [[ "$proto" == "udp" ]]; then
+      ALLOWED_UDP_PORTS="${ALLOWED_UDP_PORTS:+${ALLOWED_UDP_PORTS} }${port}"
+    fi
+  done < <(printf '%s\n' "$listen_output" | awk '
+    {
+      loc=$5
+      if (loc !~ /:[0-9]+$/) next
+      pos=0
+      for (i=length(loc); i>=1; i--) {
+        if (substr(loc,i,1)==":") { pos=i; break }
+      }
+      if (pos==0) next
+      addr=substr(loc,1,pos-1)
+      port=substr(loc,pos+1)
+      gsub(/^\[/,"",addr); gsub(/\]$/,"",addr)
+      sub(/%.*$/,"",addr)
+      if (addr ~ /^127\./ || addr=="::1" || addr ~ /^::ffff:127\./) next
+      if (port+0 < 1 || port+0 > 65535) next
+      if ($1 != "tcp" && $1 != "udp") next
+      print port "/" $1
+    }' | sort -u)
+}
+
+init_firewall_allowlist() {
+  [[ "$MANAGE_FIREWALL" == "1" ]] || return 0
+  load_firewall_state
+  local arg_tcp="" arg_udp=""
+  if [[ -n "$ALLOW_TCP_PORTS_ARG" ]]; then
+    arg_tcp=$(normalize_port_list "$ALLOW_TCP_PORTS_ARG")
+  fi
+  if [[ -n "$ALLOW_UDP_PORTS_ARG" ]]; then
+    arg_udp=$(normalize_port_list "$ALLOW_UDP_PORTS_ARG")
+  fi
+  ALLOWED_TCP_PORTS=$(normalize_port_list "${ALLOWED_TCP_PORTS:-} ${arg_tcp}")
+  ALLOWED_UDP_PORTS=$(normalize_port_list "${ALLOWED_UDP_PORTS:-} ${arg_udp}")
+
+  discover_incus_bridges
+  if [[ "$FIREWALL_STATE_LOADED" != "1" ]] && ! nft_table_present; then
+    if [[ "$INCUS_BRIDGES_PRESENT" == "1" ]]; then
+      warn "nftables: обнаружены мосты Incus — автоматическое сохранение слушающих портов пропущено. Укажите нужные порты через --allow-tcp/--allow-udp."
+    else
+      snapshot_public_listeners
+      ALLOWED_TCP_PORTS=$(normalize_port_list "$ALLOWED_TCP_PORTS")
+      ALLOWED_UDP_PORTS=$(normalize_port_list "$ALLOWED_UDP_PORTS")
+    fi
+  fi
+  if [[ -n "$ALLOWED_TCP_PORTS$ALLOWED_UDP_PORTS" ]]; then
+    info "nftables: дополнительные разрешённые порты — TCP: ${ALLOWED_TCP_PORTS:-нет}, UDP: ${ALLOWED_UDP_PORTS:-нет}"
+  fi
+}
+
+# Генерирует только собственную таблицу. Никакого "flush ruleset" здесь нет:
+# Incus ведёт таблицу inet incus самостоятельно, и скрипт к ней не обращается.
+write_nftables_config() {
+  local path="$1" tcp_ports="$2" udp_ports="$3" bridge
+  {
+    printf '%s\n' '#!/usr/sbin/nft -f'
+    printf '%s\n' '# Managed by debian13-server-setup.sh'
+    printf '%s\n' '# Incus manages its own table inet incus. Do not add "flush ruleset":'
+    printf '%s\n' '# this file atomically replaces only inet debian13_setup.'
+    printf '\n'
+    printf 'table %s %s\n' "$NFT_TABLE_FAMILY" "$NFT_TABLE_NAME"
+    printf 'delete table %s %s\n' "$NFT_TABLE_FAMILY" "$NFT_TABLE_NAME"
+    printf '\n'
+    printf 'table %s %s {\n' "$NFT_TABLE_FAMILY" "$NFT_TABLE_NAME"
+    if [[ -n "$tcp_ports" ]]; then
+      printf '    set allowed_tcp_ports {\n'
+      printf '        type inet_service\n'
+      printf '        elements = { %s }\n' "${tcp_ports// /, }"
+      printf '    }\n\n'
+    fi
+    if [[ -n "$udp_ports" ]]; then
+      printf '    set allowed_udp_ports {\n'
+      printf '        type inet_service\n'
+      printf '        elements = { %s }\n' "${udp_ports// /, }"
+      printf '    }\n\n'
+    fi
+    printf '    chain input {\n'
+    printf '        type filter hook input priority 0; policy drop;\n\n'
+    printf '        iifname "lo" accept\n'
+    printf '        ct state established,related accept\n'
+    printf '        ct state invalid drop\n\n'
+    printf '        # Служебный ICMP/ICMPv6 (ошибки, ping, NDP/RA).\n'
+    printf '        icmp type { destination-unreachable, time-exceeded, parameter-problem, echo-request } accept\n'
+    printf '        icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, echo-request, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept\n\n'
+    printf '        # DHCP-клиент на этом хосте (ответы сервера).\n'
+    printf '        udp sport 67 udp dport 68 accept\n'
+    printf '        udp sport 547 udp dport 546 accept\n\n'
+    if [[ -n "$tcp_ports" ]]; then
+      printf '        # SSH и явно разрешённые TCP-порты.\n'
+      printf '        tcp dport @allowed_tcp_ports accept\n\n'
+    fi
+    if [[ -n "$udp_ports" ]]; then
+      printf '        # Явно разрешённые UDP-порты.\n'
+      printf '        udp dport @allowed_udp_ports accept\n\n'
+    fi
+    printf '        # Мосты Incus: только DHCP/DNS до хоста.\n'
+    printf '        iifname "incusbr*" udp dport { 53, 67, 547 } accept\n'
+    printf '        iifname "incusbr*" tcp dport 53 accept\n'
+    for bridge in "${INCUS_BRIDGE_NAMES[@]:-}"; do
+      [[ -n "$bridge" ]] || continue
+      printf '        iifname "%s" udp dport { 53, 67, 547 } accept\n' "$bridge"
+      printf '        iifname "%s" tcp dport 53 accept\n' "$bridge"
+    done
+    printf '    }\n'
+    printf '\n'
+    printf '    chain forward {\n'
+    printf '        type filter hook forward priority 0; policy drop;\n\n'
+    printf '        # Не пропускаем чужой transit-трафик. Forwarded-трафик Incus\n'
+    printf '        # пропускаем к его собственным цепочкам/ACL в таблице inet incus.\n'
+    printf '        iifname "incusbr*" accept\n'
+    printf '        oifname "incusbr*" accept\n'
+    printf '        # Host-side интерфейсы Incus для routed NIC (veth) и ВМ (tap).\n'
+    printf '        iifname "veth*" accept\n'
+    printf '        oifname "veth*" accept\n'
+    printf '        iifname "tap*" accept\n'
+    printf '        oifname "tap*" accept\n'
+    for bridge in "${INCUS_BRIDGE_NAMES[@]:-}"; do
+      [[ -n "$bridge" ]] || continue
+      printf '        iifname "%s" accept\n' "$bridge"
+      printf '        oifname "%s" accept\n' "$bridge"
+    done
+    printf '    }\n'
+    printf '}\n'
+  } > "$path"
+}
+
+apply_firewall() {
+  [[ "$MANAGE_FIREWALL" == "1" ]] || return 0
+  local tcp_ports udp_ports tmp prev_file="" backup_file=""
+  tcp_ports=$(normalize_port_list "${ALLOWED_TCP_PORTS:-} $*")
+  udp_ports=$(normalize_port_list "${ALLOWED_UDP_PORTS:-}")
+
+  if [[ "$DRY_RUN" == "1" ]]; then
+    ok "nftables dry-run: ${NFT_TABLE}; default deny incoming; TCP: ${tcp_ports:-—}; UDP: ${udp_ports:-—}; таблица Incus inet incus не изменяется"
+    return 0
+  fi
+  if ! command -v nft >/dev/null 2>&1; then
+    warn "nft не найден — не могу применить firewall"
+    return 1
+  fi
+
+  discover_incus_bridges
+  tmp=$(mktemp /etc/.nftables.conf.XXXXXX) || { warn "nftables: не удалось создать временный файл"; return 1; }
+  if ! write_nftables_config "$tmp" "$tcp_ports" "$udp_ports"; then
+    rm -f "$tmp"
+    warn "nftables: не удалось сформировать конфигурацию"
+    return 1
+  fi
+  chmod 644 "$tmp"
+  if ! nft -c -f "$tmp"; then
+    rm -f "$tmp"
+    warn "nftables: конфигурация не прошла nft -c — действующие правила не изменены"
+    return 1
+  fi
+
+  if [[ -f "$NFT_CONFIG" ]]; then
+    prev_file=$(mktemp /etc/.nftables.prev.XXXXXX) || { rm -f "$tmp"; return 1; }
+    cp -p "$NFT_CONFIG" "$prev_file" || { rm -f "$tmp" "$prev_file"; return 1; }
+    if ! grep -qF '# Managed by debian13-server-setup.sh' "$NFT_CONFIG" 2>/dev/null; then
+      local bdir
+      bdir="${BACKUP_DIR}/nftables-$(date +%Y%m%d-%H%M%S)"
+      if mkdir -p "$bdir" && cp -a "$NFT_CONFIG" "${bdir}/nftables.conf"; then
+        backup_file="${bdir}/nftables.conf"
+        info "nftables: прежний ${NFT_CONFIG} сохранён в ${backup_file}"
+      else
+        warn "nftables: не удалось сохранить резервную копию ${NFT_CONFIG} — файл не заменяю"
+        rm -f "$tmp" "$prev_file"
+        return 1
+      fi
+    fi
+  fi
+
+  if ! mv -f "$tmp" "$NFT_CONFIG"; then
+    rm -f "$tmp" "$prev_file"
+    warn "nftables: не удалось записать ${NFT_CONFIG}"
+    return 1
+  fi
+  if ! nft -f "$NFT_CONFIG"; then
+    if [[ -n "$prev_file" ]]; then
+      cp -p "$prev_file" "$NFT_CONFIG" 2>/dev/null || true
+    else
+      rm -f "$NFT_CONFIG"
+    fi
+    if [[ -n "$prev_file" ]]; then rm -f "$prev_file"; fi
+    warn "nftables: nft -f завершился с ошибкой — прежние правила и файл сохранены"
+    return 1
+  fi
+  if [[ -n "$prev_file" ]]; then rm -f "$prev_file"; fi
+  if ! nft_table_present; then
+    warn "nftables: после применения таблица ${NFT_TABLE} не найдена"
+    return 1
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl enable nftables.service >/dev/null 2>&1 \
+      || warn "nftables: не удалось включить nftables.service — проверьте автозагрузку правил"
+  fi
+  if ! save_firewall_state; then
+    warn "nftables: правила применены, но не удалось сохранить список разрешённых портов в ${FIREWALL_STATE_FILE}"
+  fi
+  ok "nftables: ${NFT_TABLE} активна (TCP: ${tcp_ports:-—}; UDP: ${udp_ports:-—}); таблица Incus не изменяется"
+  return 0
+}
+
+firewall_restore_ssh_ports() {
+  [[ "$MANAGE_FIREWALL" == "1" ]] || return 0
+  if ! apply_firewall "$@"; then
+    warn "nftables: не удалось вернуть правила SSH после отката — проверьте таблицу ${NFT_TABLE} вручную"
+    return 1
+  fi
+  return 0
+}
+
+firewall_status_summary() {
+  if [[ "$MANAGE_FIREWALL" != "1" ]]; then
+    printf '%s' "отключён (--no-firewall)"
+  elif nft_table_present; then
+    printf '%s' "active (${NFT_TABLE})"
+  else
+    printf '%s' "inactive/не настроен"
+  fi
+}
+
+incus_status_summary() {
+  if ! command -v incus >/dev/null 2>&1; then
+    printf '%s' "не установлен"
+    return 0
+  fi
+  local ver svc
+  ver=$(timeout 5 incus --version 2>/dev/null | head -n1 || true)
+  if service_active incus || service_active incus.socket; then
+    svc="сервис активен"
+  else
+    svc="сервис не активен"
+  fi
+  printf '%s' "${ver:-установлен} (${svc})"
+}
+
+show_ssh_status() {
+  local sshp rl f2b fw_state incus_state tcp_allowed udp_allowed cred
+  local sw_val pkg_state="" p ps1_ok="no" swap_summary cc auto_state ntp_state
+  cred="${STATE_DIR}/admin-credentials.txt"
+  load_firewall_state
+  fw_state=$(firewall_status_summary)
+  incus_state=$(incus_status_summary)
+  tcp_allowed="${ALLOWED_TCP_PORTS:-нет}"
+  udp_allowed="${ALLOWED_UDP_PORTS:-нет}"
+  sshp=$(ssh_ports | tr '\n' ' ' | sed 's/ $//')
+  rl=$(sshd -T 2>/dev/null | awk '$1=="permitrootlogin"{print $2; exit}' || true)
+  if service_active fail2ban && fail2ban-client status sshd >/dev/null 2>&1; then
+    f2b="active (sshd jail)"
+  else
+    f2b="inactive/не настроен"
+  fi
+  sw_val=$(sysctl -n vm.swappiness 2>/dev/null || echo "?")
+  swap_summary=$(swapon --show --noheadings 2>/dev/null | awk '{print $1" ("$3")"}' | tr '\n' ' ' | sed 's/ $//' || true)
+  cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)
+  auto_state="off"
+  if [[ -f /etc/apt/apt.conf.d/20auto-upgrades ]] && grep -q 'Unattended-Upgrade "1"' /etc/apt/apt.conf.d/20auto-upgrades 2>/dev/null; then
+    auto_state="on"
+  fi
+  ntp_state=$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)
+  if grep -qxF "$PS1_LINE" /root/.bashrc 2>/dev/null; then ps1_ok="yes"; fi
+  for p in mc nano htop netstat nft; do
+    if command -v "$p" >/dev/null 2>&1; then pkg_state+="${p}:yes "; else pkg_state+="${p}:no "; fi
+  done
+  printf '\n%sСостояние сервера (debian13-server-setup)%s\n' "$C_BOLD" "$C_RESET"
+  if id "$ADMIN_USER" >/dev/null 2>&1; then
+    printf '  Пользователь: %s (sudo)\n' "$ADMIN_USER"
+  else
+    printf '  Пользователь: %s (не создан)\n' "$ADMIN_USER"
+  fi
+  printf '  SSH-порты:    %s\n' "${sshp:-?}"
+  printf '  Root-логин:   %s\n' "${rl:-?}"
+  printf '  fail2ban:     %s\n' "$f2b"
+  printf '  nftables:     %s\n' "$fw_state"
+  printf '  TCP allow:    %s (+ SSH-порты)\n' "$tcp_allowed"
+  printf '  UDP allow:    %s\n' "$udp_allowed"
+  printf '  Incus:        %s\n' "$incus_state"
+  printf '  Утилиты:      %s\n' "${pkg_state% }"
+  printf '  vm.swappiness:%s\n' " $sw_val"
+  printf '  Swap:          %s\n' "${swap_summary:-не активен}"
+  printf '  Prompt (PS1): %s\n' "$ps1_ok"
+  printf '  Сеть/BBR:     %s\n' "${cc:-?}"
+  printf '  Автообновления: %s\n' "$auto_state"
+  printf '  NTP:          %s\n' "${ntp_state:-?}"
+  if [[ -f "$cred" ]]; then
+    printf '  Пароль админа: %s (600)\n' "$cred"
+  fi
+  printf '  State:        %s\n' "$STATE_FILE"
+}
+
+# ------------------------------ SSH ------------------------------------------
+install_ssh() {
+  local ssh_bin
+  ssh_bin=$(command -v sshd 2>/dev/null || echo /usr/sbin/sshd)
+  if [[ "$DRY_RUN" != "1" ]]; then
+    if [[ ! -x "$ssh_bin" ]]; then
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssh-server >/dev/null 2>&1 \
+        || die "Не удалось установить openssh-server (SSH обязателен)"
+      ssh_bin=$(command -v sshd 2>/dev/null || echo /usr/sbin/sshd)
+    fi
+    systemctl enable ssh >/dev/null 2>&1 || systemctl enable sshd >/dev/null 2>&1 || true
+    systemctl start ssh >/dev/null 2>&1 || systemctl start sshd >/dev/null 2>&1 || true
+    if ! service_active ssh && ! service_active sshd; then
+      journalctl -u ssh -n 10 --no-pager 2>/dev/null || journalctl -u sshd -n 10 --no-pager 2>/dev/null || true
+      die "SSH (sshd) не активен, а SSH обязателен. Проверьте /etc/ssh/sshd_config и порт 22."
+    fi
+  fi
+  if [[ "$SSH_HARDENING" == "1" ]]; then
+    if ! harden_ssh; then
+      warn "SSH hardening не применён — проверьте вывод выше. Состояние не сохранено."
+      return 1
+    fi
+  fi
+  local ports
+  ports=$(ssh_ports | tr '\n' ' ' | sed 's/ $//')
+  local ssh_user="root"
+  if [[ "$DRY_RUN" == "1" && "$SSH_HARDENING" == "1" ]]; then
+    ssh_user="$ADMIN_USER"
+  elif ssh_root_login_disabled && id "$ADMIN_USER" >/dev/null 2>&1; then
+    ssh_user="$ADMIN_USER"
+  fi
+  ok "SSH-туннель доступен (порт(ы): ${ports:-22}; пользователь: ${ssh_user})"
+  return 0
+}
+
+# ------------------------------ SSH hardening --------------------------------
+normalize_ssh_ports() {
+  local input="${1//,/ }" p q dup
+  local -a out=()
+  for p in $input; do
+    if [[ ! "$p" =~ ^[0-9]{1,5}$ ]]; then
+      die "Некорректный SSH-порт: ${p}"
+    fi
+    p=$((10#$p))
+    if (( p < 1 || p > 65535 )); then
+      die "Некорректный SSH-порт: ${p}"
+    fi
+    dup=0
+    for q in "${out[@]:-}"; do
+      if [[ "$q" == "$p" ]]; then dup=1; break; fi
+    done
+    if [[ "$dup" == "0" ]]; then out+=("$p"); fi
+  done
+  if [[ ${#out[@]} -eq 0 ]]; then
+    die "Не заданы SSH-порты (--ssh-ports)"
+  fi
+  printf '%s\n' "${out[@]}"
+}
+
+random_password() {
+  openssl rand -hex 12
+}
+
+ssh_port_listening() {
+  local port="$1"
+  local out
+  out=$(ss -lntH 2>/dev/null || true)
+  printf '%s\n' "$out" | awk -v p="$port" '{ n=split($4,a,":"); if (a[n]==p) {found=1; exit} } END { exit (found ? 0 : 1) }'
+}
+
+tcp_or_udp_port_listening() {
+  ssh_port_listening "$1"
+}
+
+backup_ssh_configs() {
+  if [[ -n "$SSH_BACKUP_DIR" ]]; then return 0; fi
+  local dir
+  dir="${BACKUP_DIR}/ssh-$(date +%Y%m%d-%H%M%S)"
+  if ! mkdir -p "$dir"; then
+    warn "SSH: не удалось создать каталог резервной копии ${dir}"
+    return 1
+  fi
+  if ! cp -a /etc/ssh/sshd_config "$dir/" 2>/dev/null; then
+    warn "SSH: не удалось скопировать /etc/ssh/sshd_config в ${dir}"
+    rm -rf "$dir" 2>/dev/null || true
+    return 1
+  fi
+  if [[ -d /etc/ssh/sshd_config.d ]]; then
+    if ! cp -a /etc/ssh/sshd_config.d "$dir/" 2>/dev/null; then
+      warn "SSH: не удалось скопировать /etc/ssh/sshd_config.d в ${dir}"
+      rm -rf "$dir" 2>/dev/null || true
+      return 1
+    fi
+  fi
+  if [[ -d /etc/systemd/system/ssh.socket.d ]]; then
+    cp -a /etc/systemd/system/ssh.socket.d "$dir/" 2>/dev/null || true
+  fi
+  SSH_BACKUP_DIR="$dir"
+  return 0
+}
+
+reload_ssh_service() {
+  systemctl daemon-reload
+  if service_active ssh.socket; then
+    systemctl restart ssh.socket >/dev/null 2>&1 || return 1
+  else
+    systemctl reload ssh >/dev/null 2>&1 \
+      || systemctl restart ssh >/dev/null 2>&1 \
+      || systemctl reload sshd >/dev/null 2>&1 \
+      || systemctl restart sshd >/dev/null 2>&1 \
+      || return 1
+  fi
+  return 0
+}
+
+sshd_config_test() {
+  local ssh_bin="$1" log
+  log=$(mktemp /tmp/vpn-sshd-test.XXXXXX) \
+    || { warn "Не удалось создать временный файл для sshd -t"; return 1; }
+  if ! "$ssh_bin" -t >"$log" 2>&1; then
+    cat "$log" >&2 || true
+    rm -f "$log"
+    return 1
+  fi
+  rm -f "$log"
+  return 0
+}
+
+sshd_effective_value() {
+  local ssh_bin="$1" key="$2"
+  "$ssh_bin" -T 2>/dev/null \
+    | awk -v k="$key" 'tolower($1)==tolower(k) {print tolower($2); exit}'
+}
+
+verify_ssh_effective_config() {
+  local ssh_bin="$1" phase="$2" expected_pwauth="$3"
+  local out pwauth kbd fwd rootlogin rc=0
+  if ! out=$("$ssh_bin" -T 2>&1); then
+    warn "sshd -T завершился с ошибкой: $(printf '%s' "$out" | tr '\n' ' ' | tail -c 200)"
+    return 1
+  fi
+  pwauth=$(awk 'tolower($1)=="passwordauthentication" {print tolower($2); exit}' <<< "$out")
+  kbd=$(awk 'tolower($1)=="kbdinteractiveauthentication" {print tolower($2); exit}' <<< "$out")
+  fwd=$(awk 'tolower($1)=="allowtcpforwarding" {print tolower($2); exit}' <<< "$out")
+  rootlogin=$(awk 'tolower($1)=="permitrootlogin" {print tolower($2); exit}' <<< "$out")
+  if [[ "$pwauth" != "$expected_pwauth" ]]; then
+    warn "sshd -T: passwordauthentication=${pwauth:-?}, ожидалось ${expected_pwauth}"
+    rc=1
+  fi
+  if [[ "$kbd" != "no" ]]; then
+    warn "sshd -T: kbdinteractiveauthentication=${kbd:-?}, ожидалось no"
+    rc=1
+  fi
+  if [[ "$fwd" != "yes" ]]; then
+    warn "sshd -T: allowtcpforwarding=${fwd:-?}, ожидалось yes"
+    rc=1
+  fi
+  if [[ "$phase" == "final" ]]; then
+    if [[ "$rootlogin" != "no" ]]; then
+      warn "sshd -T: permitrootlogin=${rootlogin:-?}, ожидалось no"
+      rc=1
+    fi
+  elif [[ -z "$rootlogin" || "$rootlogin" == "no" ]]; then
+    warn "sshd -T: permitrootlogin=${rootlogin:-?} до проверки входа администратора (ожидалось не no)"
+    rc=1
+  fi
+  return "$rc"
+}
+
+restore_ssh_configs() {
+  if [[ -z "$SSH_BACKUP_DIR" || ! -d "$SSH_BACKUP_DIR" ]]; then return 0; fi
+  cp -a "${SSH_BACKUP_DIR}/sshd_config" /etc/ssh/sshd_config 2>/dev/null || true
+  rm -rf /etc/ssh/sshd_config.d
+  if [[ -d "${SSH_BACKUP_DIR}/sshd_config.d" ]]; then
+    cp -a "${SSH_BACKUP_DIR}/sshd_config.d" /etc/ssh/ 2>/dev/null || true
+  fi
+  rm -rf /etc/systemd/system/ssh.socket.d
+  if [[ -d "${SSH_BACKUP_DIR}/ssh.socket.d" ]]; then
+    cp -a "${SSH_BACKUP_DIR}/ssh.socket.d" /etc/systemd/system/ 2>/dev/null || true
+  fi
+  systemctl daemon-reload
+  reload_ssh_service >/dev/null 2>&1 || true
+  SSH_BACKUP_DIR=""
+}
+
+configure_ssh_ports() {
+  local -a desired=("$@")
+  local sorted_desired current_str f p ssh_bin
+  ssh_bin=$(command -v sshd 2>/dev/null || echo /usr/sbin/sshd)
+  sorted_desired=$(printf '%s\n' "${desired[@]}" | sort -nu | tr '\n' ' ' | sed 's/ $//')
+  current_str=$(ssh_ports | tr '\n' ' ' | sed 's/ $//')
+  if [[ "$current_str" == "$sorted_desired" ]] && ssh_ports_file_matches "${desired[@]}"; then
+    local all_listening=1
+    for p in "${desired[@]}"; do
+      if ! ssh_port_listening "$p"; then
+        warn "SSH: порт ${p} указан в конфигурации, но не слушается — перенастраиваю"
+        all_listening=0
+        break
+      fi
+    done
+    if [[ "$all_listening" == "1" ]]; then
+      ok "SSH: порты уже настроены (${sorted_desired})"
+      return 0
+    fi
+  fi
+  if ! backup_ssh_configs; then
+    warn "SSH: не удалось сохранить резервную копию конфигурации — порты не меняю"
+    return 1
+  fi
+  for f in /etc/ssh/sshd_config "${SSH_CONFIG_DIR}"/*.conf; do
+    if [[ ! -f "$f" ]]; then continue; fi
+    if [[ "$f" == "$SSH_PORTS_CONF" ]]; then continue; fi
+    sed -i -E 's/^([[:space:]]*Port[[:space:]]+)/# [vpn-installer] \1/' "$f" 2>/dev/null || true
+  done
+  mkdir -p "$SSH_CONFIG_DIR"
+  {
+    echo "# Managed by vpn-installer"
+    for p in "${desired[@]}"; do echo "Port ${p}"; done
+  } > "$SSH_PORTS_CONF"
+  chmod 600 "$SSH_PORTS_CONF"
+  if [[ -d /etc/systemd/system/ssh.socket.d && -f /etc/systemd/system/ssh.socket.d/10-vpn-installer.conf ]] && ! service_active ssh.socket; then
+    rm -f /etc/systemd/system/ssh.socket.d/10-vpn-installer.conf
+  fi
+  if service_active ssh.socket; then
+    mkdir -p /etc/systemd/system/ssh.socket.d
+    {
+      echo "[Socket]"
+      echo "ListenStream="
+      for p in "${desired[@]}"; do echo "ListenStream=${p}"; done
+    } > /etc/systemd/system/ssh.socket.d/10-vpn-installer.conf
+  fi
+  if ! sshd_config_test "$ssh_bin"; then
+    restore_ssh_configs
+    warn "sshd: конфигурация не прошла проверку; изменения SSH откатаны"
+    return 1
+  fi
+  if ! reload_ssh_service; then
+    restore_ssh_configs
+    warn "sshd: не удалось перезапустить сервис; изменения SSH откатаны"
+    return 1
+  fi
+  sleep 1
+  for p in "${desired[@]}"; do
+    if ! ssh_port_listening "$p"; then
+      warn "SSH: порт ${p} не слушается после изменения — откатываю"
+      restore_ssh_configs
+      return 1
+    fi
+  done
+  ok "SSH: порты ${desired[*]}"
+  return 0
+}
+
+write_ssh_hardening_conf() {
+  local mode="$1" pwauth="yes"
+  if [[ "$SSH_KEYS_ONLY" == "1" ]]; then pwauth="no"; fi
+  mkdir -p "$SSH_CONFIG_DIR" || return 1
+  {
+    echo "# Managed by vpn-installer"
+    echo "PubkeyAuthentication yes"
+    echo "PasswordAuthentication ${pwauth}"
+    echo "KbdInteractiveAuthentication no"
+    echo "AllowTcpForwarding yes"
+    echo "MaxAuthTries 4"
+    echo "LoginGraceTime 30"
+    echo "PermitEmptyPasswords no"
+    echo "X11Forwarding no"
+    echo "AllowAgentForwarding no"
+    echo "PermitTunnel no"
+    echo "ClientAliveInterval 300"
+    echo "ClientAliveCountMax 2"
+    echo "MaxSessions 10"
+    echo "LogLevel VERBOSE"
+    if [[ "$mode" == "final" ]]; then
+      echo "PermitRootLogin no"
+    fi
+  } > "$SSH_HARDENING_CONF" || return 1
+  chmod 600 "$SSH_HARDENING_CONF" || return 1
+  return 0
+}
+
+ssh_ports_file_matches() {
+  local -a desired=("$@")
+  [[ -f "$SSH_PORTS_CONF" ]] || return 1
+  local current_file sorted_desired
+  current_file=$(awk '$1=="Port"{print $2}' "$SSH_PORTS_CONF" 2>/dev/null | sort -nu | tr '\n' ' ' | sed 's/ $//')
+  sorted_desired=$(printf '%s\n' "${desired[@]}" | sort -nu | tr '\n' ' ' | sed 's/ $//')
+  [[ "$current_file" == "$sorted_desired" ]]
+}
+
+write_ssh_forwarding_conf() {
+  mkdir -p "$SSH_CONFIG_DIR" || return 1
+  {
+    echo "# Managed by vpn-installer"
+    echo "# AllowTcpForwarding нужен для ssh -D (SOCKS5)"
+    echo "AllowTcpForwarding yes"
+  } > "$SSH_FORWARDING_CONF" || return 1
+  chmod 600 "$SSH_FORWARDING_CONF" || return 1
+  return 0
+}
+
+remove_legacy_managed_ssh_conf() {
+  local f
+  if [[ -z "$SSH_BACKUP_DIR" || ! -d "$SSH_BACKUP_DIR" ]]; then
+    warn "SSH: резервная копия конфигурации отсутствует — устаревшие файлы не удаляю."
+    return 0
+  fi
+  for f in "${LEGACY_SSH_MANAGED_CONFS[@]}"; do
+    [[ -f "$f" ]] || continue
+    if ! grep -qF '# Managed by vpn-installer' "$f" 2>/dev/null \
+       && ! grep -qE '^[[:space:]]*AllowTcpForwarding[[:space:]]+yes[[:space:]]*$' "$f" 2>/dev/null; then
+      warn "SSH: ${f} не похож на управляемый vpn-installer — оставляю без изменений."
+      continue
+    fi
+    if rm -f "$f"; then
+      info "SSH: удалён устаревший файл ${f} (резервная копия сохранена)"
+    else
+      warn "SSH: не удалось удалить устаревший файл ${f}"
+    fi
+  done
+  return 0
+}
+
+create_admin_user() {
+  local user="$ADMIN_USER" home keys pass_state has_keys=0 p1 p2
+  if [[ ! "$user" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+    die "Некорректное имя администратора: ${user}"
+  fi
+  if [[ "$user" == "root" ]]; then die "ADMIN_USER не может быть root"; fi
+  if [[ -n "$ADMIN_PASSWORD" ]]; then
+    if [[ "$ADMIN_PASSWORD" == *:* || "$ADMIN_PASSWORD" == *$'\n'* ]]; then
+      die "Пароль администратора не должен содержать ':' или перевод строки"
+    fi
+    if (( ${#ADMIN_PASSWORD} < 8 )); then
+      warn "Пароль администратора короче 8 символов"
+    fi
+  fi
+  if ! command -v sudo >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends sudo >/dev/null 2>&1 \
+      || die "Не удалось установить sudo"
+  fi
+  if ! id "$user" >/dev/null 2>&1; then
+    useradd -m -s /bin/bash -G sudo "$user" || die "Не удалось создать пользователя ${user}"
+  else
+    usermod -aG sudo "$user" 2>/dev/null || true
+  fi
+  home=$(getent passwd "$user" | cut -d: -f6)
+  if [[ -z "$home" || ! -d "$home" ]]; then
+    home="/home/${user}"
+    mkdir -p "$home"
+    chown "$user:$user" "$home"
+  fi
+  mkdir -p "${home}/.ssh"
+  chmod 700 "${home}/.ssh"
+  chown "$user:$user" "${home}/.ssh"
+  keys="${home}/.ssh/authorized_keys"
+  if [[ -s /root/.ssh/authorized_keys && ! -s "$keys" ]]; then
+    cp /root/.ssh/authorized_keys "$keys"
+  fi
+  if [[ -n "$ADMIN_PUBKEY" ]]; then
+    if [[ "$ADMIN_PUBKEY" != ssh-* && "$ADMIN_PUBKEY" != ecdsa-* && "$ADMIN_PUBKEY" != sk-* ]]; then
+      die "--admin-pubkey: строка не похожа на публичный SSH-ключ"
+    fi
+    if ! grep -qxF "$ADMIN_PUBKEY" "$keys" 2>/dev/null; then
+      printf '%s\n' "$ADMIN_PUBKEY" >> "$keys"
+    fi
+  fi
+  if [[ -f "$keys" ]]; then
+    chown "$user:$user" "$keys"
+    chmod 600 "$keys"
+    if [[ -s "$keys" ]]; then has_keys=1; fi
+  fi
+
+  pass_state=$(passwd -S "$user" 2>/dev/null | awk '{print $2}' || true)
+  if [[ "$SSH_KEYS_ONLY" == "1" ]]; then
+    if [[ "$has_keys" != "1" ]]; then
+      die "SSH keys-only: у ${user} нет authorized_keys. Добавьте ключ (--admin-pubkey) или положите /root/.ssh/authorized_keys."
+    fi
+  elif [[ -n "$ADMIN_PASSWORD" ]]; then
+    printf '%s:%s\n' "$user" "$ADMIN_PASSWORD" | chpasswd || die "Не удалось задать пароль для ${user}"
+    ADMIN_PASSWORD_SET=1
+  elif [[ "$pass_state" != "P" ]]; then
+    if [[ -t 0 && "$ASSUME_YES" != "1" ]]; then
+      while true; do
+        read -r -s -p "Пароль для ${user}: " p1 || true; echo
+        if [[ -z "$p1" ]]; then
+          ADMIN_PASSWORD=$(random_password)
+          ADMIN_PASSWORD_GENERATED=1
+          break
+        fi
+        read -r -s -p "Повторите пароль: " p2 || true; echo
+        if [[ "$p1" != "$p2" ]]; then
+          warn "Пароли не совпадают. Введите пароль ещё раз."
+          continue
+        fi
+        if [[ "$p1" == *:* || "$p1" == *$'\n'* ]]; then
+          warn "Пароль не должен содержать ':' или перевод строки. Введите другой пароль."
+          continue
+        fi
+        ADMIN_PASSWORD="$p1"
+        break
+      done
+    else
+      ADMIN_PASSWORD=$(random_password)
+      ADMIN_PASSWORD_GENERATED=1
+    fi
+    printf '%s:%s\n' "$user" "$ADMIN_PASSWORD" | chpasswd || die "Не удалось задать пароль для ${user}"
+    ADMIN_PASSWORD_SET=1
+  fi
+
+  # Если администратор уже существует и пароль у него установлен, но пароль не
+  # задавался через --admin-password, скрипт в дальнейшем не сможет выполнить
+  # test_admin_login без ключа; предупредим об этом заранее при создании/проверке.
+  if [[ "$SSH_KEYS_ONLY" != "1" && -z "$ADMIN_PASSWORD" && "$pass_state" == "P" ]]; then
+    if [[ -t 0 && "$ASSUME_YES" != "1" ]]; then
+      read -r -s -p "Пароль существующего ${user} для проверки SSH (Enter — пропустить; нужен --allow-unverified-ssh или ключ): " p1 || true; echo
+      if [[ -n "$p1" ]]; then
+        ADMIN_PASSWORD="$p1"
+      fi
+    fi
+  fi
+  # Не оставляем администратора заблокированным после серии неудачных попыток
+  # входа (pam_faillock) и не допускаем истечения срока действия учётной записи.
+  if [[ "$SSH_KEYS_ONLY" != "1" ]]; then
+    pass_state=$(passwd -S "$user" 2>/dev/null | awk '{print $2}' || true)
+    if [[ "$pass_state" == "L" ]]; then
+      usermod -U "$user" >/dev/null 2>&1 || warn "Не удалось разблокировать пароль ${user}"
+    fi
+    if command -v faillock >/dev/null 2>&1; then
+      faillock --user "$user" --reset >/dev/null 2>&1 || true
+    fi
+  fi
+  if command -v chage >/dev/null 2>&1; then
+    chage -E -1 -M 99999 "$user" >/dev/null 2>&1 || true
+  fi
+
+  if [[ "$ADMIN_PASSWORD_SET" == "1" && "$ADMIN_PASSWORD_GENERATED" == "1" && -n "$ADMIN_PASSWORD" ]]; then
+    mkdir -p "$STATE_DIR"
+    {
+      printf 'admin_user=%s\n' "$user"
+      printf 'admin_password=%s\n' "$ADMIN_PASSWORD"
+      printf 'ssh_ports=%s\n' "$SSH_PORTS"
+    } > "${STATE_DIR}/admin-credentials.txt"
+    chmod 600 "${STATE_DIR}/admin-credentials.txt"
+  fi
+
+  if id -nG "$user" | grep -w sudo >/dev/null; then
+    ok "Администратор ${user}: группа sudo"
+  else
+    warn "Пользователь ${user} не в группе sudo — проверьте /etc/group"
+  fi
+  if sudo -l -U "$user" >/dev/null 2>&1; then
+    ok "sudo для ${user} доступен"
+  else
+    warn "sudo -l -U ${user} не сработал — проверьте sudoers"
+  fi
+}
+
+test_admin_login() {
+  local user="$1" pass="$2"
+  shift 2
+  local -a ports=("$@")
+  command -v ssh >/dev/null 2>&1 || return 2
+  local askpass log rc=0 p
+  askpass=$(mktemp /tmp/vpn-askpass.XXXXXX) \
+    || { warn "Не удалось создать временный askpass-скрипт"; return 2; }
+  log=$(mktemp /tmp/vpn-ssh-test.XXXXXX) \
+    || { rm -f "$askpass"; warn "Не удалось создать временный лог SSH-проверки"; return 2; }
+  # Внутренний $VPN_TEST_PASSWORD должен раскрываться уже в askpass-скрипте.
+  # shellcheck disable=SC2016
+  printf '#!/bin/sh\nprintf "%%s\\n" "$VPN_TEST_PASSWORD"\n' > "$askpass"
+  chmod 700 "$askpass"
+  for p in "${ports[@]}"; do
+    : > "$log"
+    if VPN_TEST_PASSWORD="$pass" SSH_ASKPASS="$askpass" SSH_ASKPASS_REQUIRE=force DISPLAY=:0 \
+       timeout 15 setsid -w ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+       -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 \
+       -o ConnectTimeout=5 -p "$p" "${user}@127.0.0.1" 'id -un' </dev/null >"$log" 2>&1; then
+      ok "SSH: вход ${user}@127.0.0.1:${p} проверен"
+    else
+      warn "SSH: вход ${user}@127.0.0.1:${p} не удался: $(tr '\n' ' ' < "$log" 2>/dev/null | tail -c 180)"
+      rc=1
+    fi
+  done
+  rm -f "$askpass" "$log"
+  return "$rc"
+}
+
+test_admin_key_login() {
+  local user="$1"
+  shift
+  local -a ports=("$@")
+  local key="" k rc=0 p
+  for k in /root/.ssh/id_ed25519 /root/.ssh/id_rsa /root/.ssh/id_ecdsa; do
+    if [[ -f "$k" ]]; then key="$k"; break; fi
+  done
+  if [[ -z "$key" ]]; then return 2; fi
+  local log
+  log=$(mktemp /tmp/vpn-ssh-test.XXXXXX) \
+    || { warn "Не удалось создать временный лог SSH-проверки"; return 2; }
+  for p in "${ports[@]}"; do
+    : > "$log"
+    if timeout 15 ssh -i "$key" -o BatchMode=yes -o IdentitiesOnly=yes \
+       -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+       -o ConnectTimeout=5 -p "$p" "${user}@127.0.0.1" 'id -un' </dev/null >"$log" 2>&1; then
+      ok "SSH: вход по ключу ${user}@127.0.0.1:${p} проверен"
+    else
+      warn "SSH: вход по ключу ${user}@127.0.0.1:${p} не удался: $(tr '\n' ' ' < "$log" 2>/dev/null | tail -c 180)"
+      rc=1
+    fi
+  done
+  rm -f "$log"
+  return "$rc"
+}
+
+configure_fail2ban() {
+  local -a ports=("$@")
+  local csv ssh_unit="ssh.service"
+  csv=$(printf '%s\n' "${ports[@]}" | tr '\n' ',' | sed 's/,$//')
+  if service_active sshd && ! service_active ssh; then
+    ssh_unit="sshd.service"
+  fi
+  if ! command -v fail2ban-client >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends fail2ban python3-systemd nftables >/dev/null 2>&1 \
+      || { warn "Не удалось установить fail2ban"; return 0; }
+  fi
+  mkdir -p /etc/fail2ban/jail.d
+  cat > /etc/fail2ban/jail.d/vpn-installer-ssh.conf <<EOF
+[sshd]
+enabled = true
+port = ${csv}
+backend = systemd
+maxretry = 5
+findtime = 10m
+bantime = 1h
+ignoreip = 127.0.0.1/8 ::1
+journalmatch = _SYSTEMD_UNIT=${ssh_unit}
+EOF
+  if [[ -n "${FAIL2BAN_BANACTION:-}" ]]; then
+    printf 'banaction = %s\n' "$FAIL2BAN_BANACTION" >> /etc/fail2ban/jail.d/vpn-installer-ssh.conf
+  else
+    printf 'banaction = nftables\n' >> /etc/fail2ban/jail.d/vpn-installer-ssh.conf
+  fi
+  systemctl enable fail2ban >/dev/null 2>&1 || true
+  if ! systemctl restart fail2ban; then
+    warn "fail2ban не запустился"
+    journalctl -u fail2ban -n 20 --no-pager 2>/dev/null || true
+    return 0
+  fi
+  sleep 1
+  if fail2ban-client status sshd >/dev/null 2>&1; then
+    ok "fail2ban: sshd jail активен (порты ${csv})"
+  else
+    warn "fail2ban: sshd jail не активен"
+    journalctl -u fail2ban -n 20 --no-pager 2>/dev/null || true
+  fi
+}
+
+harden_ssh() {
+  if [[ "$SSH_HARDENING" != "1" ]]; then return 0; fi
+  if [[ "$DRY_RUN" == "1" ]]; then
+    local dry_ports
+    dry_ports=$(normalize_ssh_ports "${SSH_PORTS:-22}" | tr '\n' ' ' | sed 's/ $//')
+    ok "SSH hardening dry-run: порты ${dry_ports}; админ ${ADMIN_USER}; root-логин off; fail2ban"
+    return 0
+  fi
+  info "Настройка SSH: порты ${SSH_PORTS}, sudo-пользователь ${ADMIN_USER}, fail2ban..."
+  local -a ports=() previous_ports=() fw_transition_ports=()
+  local p test_rc=1 ssh_bin="" root_effective="" root_already_no=0 phase="pre" expected_pwauth="yes"
+  while read -r p; do
+    if [[ -n "$p" ]]; then ports+=("$p"); fi
+  done < <(normalize_ssh_ports "$SSH_PORTS")
+  if [[ ${#ports[@]} -eq 0 ]]; then die "Не заданы SSH-порты"; fi
+  while read -r p; do
+    if [[ -n "$p" ]]; then previous_ports+=("$p"); fi
+  done < <(ssh_ports)
+
+  if [[ "$MANAGE_FIREWALL" == "1" ]]; then
+    # На время переноса разрешаем и старые, и новые SSH-порты. Старые будут
+    # закрыты только после успешной проверки входа администратора.
+    fw_transition_ports=("${ports[@]}")
+    for p in "${previous_ports[@]}"; do
+      if [[ " ${fw_transition_ports[*]} " != *" ${p} "* ]]; then
+        fw_transition_ports+=("$p")
+      fi
+    done
+    if ! apply_firewall "${fw_transition_ports[@]}"; then
+      warn "SSH: не удалось применить nftables — изменения SSH не применяю."
+      return 1
+    fi
+  else
+    warn "nftables отключён (--no-firewall): убедитесь, что SSH-порты ${ports[*]} открыты на сервере и у провайдера."
+  fi
+
+  if ! backup_ssh_configs; then
+    firewall_restore_ssh_ports "${previous_ports[@]}" || true
+    warn "SSH: не удалось создать резервную копию конфигурации — изменения SSH не применяю."
+    return 1
+  fi
+  create_admin_user
+
+  if ! configure_ssh_ports "${ports[@]}"; then
+    firewall_restore_ssh_ports "${previous_ports[@]}" || true
+    warn "SSH: не удалось применить новые порты — root-логин не меняю."
+    return 1
+  fi
+
+  ssh_bin=$(command -v sshd 2>/dev/null || echo /usr/sbin/sshd)
+  if [[ "$SSH_KEYS_ONLY" == "1" ]]; then expected_pwauth="no"; fi
+  # Эффективный PermitRootLogin определяем ДО удаления устаревших managed-файлов:
+  # иначе старый 50-vpn-installer-hardening.conf мог бы временно снять защиту при reload.
+  root_effective=$(sshd_effective_value "$ssh_bin" permitrootlogin || true)
+  if [[ "$root_effective" == "no" ]]; then root_already_no=1; fi
+  if [[ "$root_already_no" == "1" ]]; then phase="final"; else phase="pre"; fi
+
+  # Managed-файлы 00-vpn-installer-* сортируются раньше 00password.conf и
+  # 50-cloud-init.conf, поэтому выигрывают при first-value-wins в OpenSSH.
+  if ! write_ssh_forwarding_conf; then
+    restore_ssh_configs
+    firewall_restore_ssh_ports "${previous_ports[@]}" || true
+    warn "sshd: не удалось записать конфигурацию forwarding — изменения SSH откатаны"
+    return 1
+  fi
+  if ! write_ssh_hardening_conf "$phase"; then
+    restore_ssh_configs
+    firewall_restore_ssh_ports "${previous_ports[@]}" || true
+    warn "sshd: не удалось записать hardening-конфиг — изменения SSH откатаны"
+    return 1
+  fi
+  remove_legacy_managed_ssh_conf
+
+  if ! sshd_config_test "$ssh_bin"; then
+    restore_ssh_configs
+    firewall_restore_ssh_ports "${previous_ports[@]}" || true
+    warn "sshd: ${phase}-конфиг не прошёл проверку — изменения SSH откатаны"
+    return 1
+  fi
+  if ! reload_ssh_service; then
+    restore_ssh_configs
+    firewall_restore_ssh_ports "${previous_ports[@]}" || true
+    warn "sshd: не удалось перезагрузить сервис — изменения SSH откатаны"
+    return 1
+  fi
+  sleep 1
+  if ! verify_ssh_effective_config "$ssh_bin" "$phase" "$expected_pwauth"; then
+    restore_ssh_configs
+    firewall_restore_ssh_ports "${previous_ports[@]}" || true
+    warn "sshd: эффективная конфигурация не соответствует ожидаемой (${phase}) — изменения SSH откатаны"
+    return 1
+  fi
+
+  if [[ "$SSH_KEYS_ONLY" == "1" ]]; then
+    if test_admin_key_login "$ADMIN_USER" "${ports[@]}"; then
+      test_rc=0
+    else
+      test_rc=$?
+    fi
+    if [[ "$test_rc" == "2" ]]; then
+      warn "Не могу проверить вход по ключу: на сервере нет приватного ключа root."
+      if [[ "$ALLOW_UNVERIFIED_SSH" == "1" ]]; then
+        warn "--allow-unverified-ssh: продолжаю без проверки входа; root-логин будет отключён."
+        test_rc=0
+      fi
+    fi
+  else
+    if [[ -n "$ADMIN_PASSWORD" ]]; then
+      if test_admin_login "$ADMIN_USER" "$ADMIN_PASSWORD" "${ports[@]}"; then
+        test_rc=0
+      else
+        test_rc=$?
+      fi
+    else
+      warn "Пароль администратора неизвестен — проверить вход автоматически нельзя."
+      test_rc=2
+      if [[ "$ALLOW_UNVERIFIED_SSH" == "1" ]]; then
+        warn "--allow-unverified-ssh: продолжаю без проверки входа; root-логин будет отключён."
+        test_rc=0
+      fi
+    fi
+  fi
+
+  if [[ "$test_rc" != "0" ]]; then
+    warn "SSH: проверка входа администратора не удалась — откатываю изменения SSH, root-логин оставляю."
+    if [[ "$test_rc" == "2" ]]; then
+      warn "Автоматическая проверка входа невозможна. Для явного продолжения используйте --allow-unverified-ssh (--yes не заменяет этот флаг)."
+    fi
+    restore_ssh_configs
+    local -a cur_ports=()
+    while read -r p; do
+      if [[ -n "$p" ]]; then cur_ports+=("$p"); fi
+    done < <(ssh_ports)
+    firewall_restore_ssh_ports "${cur_ports[@]}" || true
+    if [[ "$FAIL2BAN" == "1" ]]; then configure_fail2ban "${cur_ports[@]}"; fi
+    return 1
+  fi
+
+  # Если root уже был отключён до запуска (phase=final), финальный конфиг уже
+  # применён и проверен; повторно root-логин не включаем.
+  if [[ "$root_already_no" != "1" ]]; then
+    if ! write_ssh_hardening_conf "final"; then
+      restore_ssh_configs
+      firewall_restore_ssh_ports "${previous_ports[@]}" || true
+      warn "sshd: не удалось записать финальный hardening-конфиг — изменения SSH откатаны"
+      return 1
+    fi
+    if ! sshd_config_test "$ssh_bin"; then
+      restore_ssh_configs
+      firewall_restore_ssh_ports "${previous_ports[@]}" || true
+      warn "sshd: финальный конфиг не прошёл проверку — изменения SSH откатаны"
+      return 1
+    fi
+    if ! reload_ssh_service; then
+      restore_ssh_configs
+      firewall_restore_ssh_ports "${previous_ports[@]}" || true
+      warn "sshd: не удалось перезагрузить сервис — изменения SSH откатаны"
+      return 1
+    fi
+    sleep 1
+    if ! verify_ssh_effective_config "$ssh_bin" "final" "$expected_pwauth"; then
+      restore_ssh_configs
+      firewall_restore_ssh_ports "${previous_ports[@]}" || true
+      warn "sshd: финальная эффективная конфигурация не соответствует ожидаемой — изменения SSH откатаны"
+      return 1
+    fi
+  fi
+
+  # Если порт был заменён (например, 22 -> 2222), убеждаемся, что старый
+  # слушатель действительно закрыт, и убираем его из nftables только после
+  # успешного подтверждения входа на новом порту.
+  local oldp
+  for oldp in "${previous_ports[@]}"; do
+    if [[ " ${ports[*]} " != *" ${oldp} "* ]] && ssh_port_listening "$oldp"; then
+      warn "SSH: старый порт ${oldp} всё ещё слушается после переноса — откатываю изменения"
+      restore_ssh_configs
+      firewall_restore_ssh_ports "${previous_ports[@]}" || true
+      if [[ "$FAIL2BAN" == "1" ]]; then configure_fail2ban "${previous_ports[@]}"; fi
+      return 1
+    fi
+  done
+  if [[ "$MANAGE_FIREWALL" == "1" ]]; then
+    if ! apply_firewall "${ports[@]}"; then
+      warn "SSH перенастроен, но nftables не удалось перевести на финальные порты; временно могут оставаться открыты ${previous_ports[*]}."
+    fi
+  fi
+
+  if [[ "$FAIL2BAN" == "1" ]]; then configure_fail2ban "${ports[@]}"; fi
+  if [[ "$ADMIN_PASSWORD_GENERATED" == "1" ]]; then
+    warn "Пароль ${ADMIN_USER}: ${ADMIN_PASSWORD} (сохранён в ${STATE_DIR}/admin-credentials.txt)"
+  fi
+  ok "SSH: root-логин отключён; вход через ${ADMIN_USER} (sudo), порты ${ports[*]}"
+  if [[ " ${ports[*]} " != *" 22 "* ]]; then
+    warn "SSH: порт 22 отключён. Убедитесь, что порт(ы) ${ports[*]} открыты в firewall провайдера."
+  else
+    info "SSH: активный порт(ы) — ${ports[*]}."
+  fi
+  return 0
+}
+
+print_setup_summary() {
+  local sshp rl f2b fw_state incus_state cred shown_user="root" sw_val pkg_state="" p ps1_ok="no" swap_summary cc auto_state ntp_state
+  cred="${STATE_DIR}/admin-credentials.txt"
+  load_firewall_state
+  fw_state=$(firewall_status_summary)
+  incus_state=$(incus_status_summary)
+  sshp=$(ssh_ports | tr '\n' ' ' | sed 's/ $//')
+  rl=$(sshd -T 2>/dev/null | awk '$1=="permitrootlogin"{print $2; exit}' || true)
+  if service_active fail2ban && fail2ban-client status sshd >/dev/null 2>&1; then
+    f2b="active (sshd jail)"
+  else
+    f2b="inactive/не настроен"
+  fi
+  sw_val=$(sysctl -n vm.swappiness 2>/dev/null || echo "?")
+  swap_summary=$(swapon --show --noheadings 2>/dev/null | awk '{print $1" ("$3")"}' | tr '\n' ' ' | sed 's/ $//' || true)
+  cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)
+  auto_state="off"
+  if [[ -f /etc/apt/apt.conf.d/20auto-upgrades ]] && grep -q 'Unattended-Upgrade "1"' /etc/apt/apt.conf.d/20auto-upgrades 2>/dev/null; then
+    auto_state="on"
+  fi
+  ntp_state=$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)
+  for p in mc nano htop netstat nft; do
+    if command -v "$p" >/dev/null 2>&1; then pkg_state+="${p}:yes "; else pkg_state+="${p}:no "; fi
+  done
+  if grep -qxF "$PS1_LINE" /root/.bashrc 2>/dev/null; then ps1_ok="yes"; fi
+
+  printf '\n%s=== debian13-server-setup готово ===%s\n' "$C_BOLD" "$C_RESET"
+  if [[ "$BASE_SETUP" == "1" ]]; then
+    printf '  База:          утилиты %s\n' "${pkg_state% }"
+    local hn_val
+    hn_val=$(tr -d '[:space:]' < /etc/hostname 2>/dev/null || true)
+    [[ -n "$hn_val" ]] || hn_val=$(hostname 2>/dev/null || echo '?')
+    printf '  Hostname:      %s (/etc/hostname)\n' "$hn_val"
+    printf '  Prompt (PS1):  %s (.bashrc)\n' "$ps1_ok"
+    printf '  vm.swappiness: %s\n' "$sw_val"
+    printf '  Swap:          %s\n' "${swap_summary:-не активен}"
+    printf '  Сеть/BBR:      %s\n' "${cc:-?}"
+    printf '  Автообновления: %s\n' "$auto_state"
+    printf '  NTP:           %s\n' "${ntp_state:-?}"
+  fi
+  if [[ "$SSH_HARDENING" == "1" ]]; then
+    shown_user="$ADMIN_USER"
+    if [[ "$shown_user" == "root" ]]; then
+      printf '  Пользователь:  root\n'
+    else
+      printf '  Пользователь:  %s (sudo)\n' "$shown_user"
+    fi
+    printf '  SSH-порты:     %s\n' "${sshp:-?}"
+    printf '  Root-логин:    %s\n' "${rl:-?}"
+    printf '  fail2ban:      %s\n' "$f2b"
+    if [[ -f "$cred" ]]; then
+      printf '  Пароль админа: %s (600)\n' "$cred"
+    fi
+  else
+    printf '  SSH-hardening: отключён (--base-only)\n'
+  fi
+  printf '  nftables:      %s\n' "$fw_state"
+  printf '  TCP allow:     %s (+ SSH-порты)\n' "${ALLOWED_TCP_PORTS:-нет}"
+  printf '  UDP allow:     %s\n' "${ALLOWED_UDP_PORTS:-нет}"
+  printf '  Incus:         %s\n' "$incus_state"
+  if [[ "$DRY_RUN" == "1" ]]; then
+    local plan_ports plan_root plan_f2b
+    plan_ports=$(normalize_ssh_ports "${SSH_PORTS:-22}" | tr '\n' ' ' | sed 's/ $//')
+    if [[ "$SSH_HARDENING" == "1" ]]; then plan_root="off"; else plan_root="без изменений"; fi
+    if [[ "$SSH_HARDENING" == "1" && "$FAIL2BAN" == "1" ]]; then plan_f2b="on"; else plan_f2b="off"; fi
+    if [[ "$BASE_SETUP" == "1" ]]; then
+      printf '  DRY-RUN:       изменения не применялись; план: apt update/upgrade, mc/nano/htop/net-tools, PS1 в .bashrc, vm.swappiness=%s\n' "$SWAPPINESS"
+      if [[ "$NO_SWAP" == "1" ]]; then
+        printf '  DRY-RUN:       swap: отключён (--no-swap)\n'
+      elif [[ -n "$SWAP_SIZE_ARG" ]]; then
+        printf '  DRY-RUN:       swap: создать /swapfile %sG + fstab\n' "$SWAP_SIZE_ARG"
+      else
+        printf '  DRY-RUN:       swap: интерактивный выбор размера (или --swap-size N)\n'
+      fi
+      printf '  DRY-RUN:       tuning: %s; auto-updates: %s; NTP: on\n' \
+        "$([[ "$TUNING" == "1" ]] && echo 'security/network/BBR' || echo 'off')" \
+        "$([[ "$AUTO_UPDATES" == "1" ]] && echo 'on' || echo 'off')"
+      if [[ "$INCUS_INSTALL" == "1" ]]; then
+        printf '  DRY-RUN:       Incus: установить LTS 7.0 из репозитория Zabbly lts-7.0\n'
+      else
+        printf '  DRY-RUN:       Incus: не устанавливать\n'
+      fi
+    fi
+    if [[ "$MANAGE_FIREWALL" == "1" ]]; then
+      printf '  DRY-RUN:       nftables: %s, default deny incoming, таблица Incus не изменяется\n' "$NFT_TABLE"
+    else
+      printf '  DRY-RUN:       nftables: отключён (--no-firewall)\n'
+    fi
+    if [[ "$SSH_HARDENING" == "1" ]]; then
+      printf '  DRY-RUN:       план SSH: порты %s, root-логин %s, fail2ban %s\n' "$plan_ports" "$plan_root" "$plan_f2b"
+    fi
+  fi
+  if [[ "$ADMIN_PASSWORD_GENERATED" == "1" ]]; then
+    warn "Пароль ${ADMIN_USER}: ${ADMIN_PASSWORD} (сохранён в ${cred})"
+  fi
+}
+
+configure_locale_and_timezone() {
+  if [[ "$BASE_SETUP" != "1" || "$SKIP_LOCALE_CONFIG" == "1" || "$DRY_RUN" == "1" || "$ASSUME_YES" == "1" || ! -t 0 || ! -t 1 ]]; then
+    if [[ "$BASE_SETUP" == "1" && "$DRY_RUN" != "1" && "$ASSUME_YES" != "1" ]]; then
+      if [[ "$SKIP_LOCALE_CONFIG" != "1" ]]; then
+        info "locales/tzdata: нет интерактивного TTY — интерактивная настройка пропущена."
+      fi
+    fi
+    return 0
+  fi
+  if ! command -v dpkg-reconfigure >/dev/null 2>&1; then
+    warn "dpkg-reconfigure не найден — пропускаю настройку locales/tzdata"
+    return 0
+  fi
+  info "Настройка локалей и часового пояса..."
+  DEBIAN_FRONTEND=dialog dpkg-reconfigure locales || warn "dpkg-reconfigure locales завершился с ошибкой"
+  DEBIAN_FRONTEND=dialog dpkg-reconfigure tzdata || warn "dpkg-reconfigure tzdata завершился с ошибкой"
+}
+
+main() {
+  parse_args "$@"
+  apply_dry_run_paths
+  if [[ "$BASE_ONLY" == "1" && "$SSH_ONLY" == "1" ]]; then
+    die "--base-only и --ssh-only нельзя использовать вместе."
+  fi
+
+  if [[ "$LIST_ONLY" == "1" ]]; then
+    load_state
+    show_ssh_status
+    exit 0
+  fi
+
+  check_root
+  check_os
+  install_base_packages
+  init_firewall_allowlist
+  load_state
+  prompt_hostname
+  prompt_admin_username
+  prompt_ssh_port_move
+  prompt_incus_install
+
+  if [[ "$SSH_HARDENING" == "1" ]]; then
+    info "SSH hardening: порты ${SSH_PORTS}, администратор ${ADMIN_USER}, fail2ban ${FAIL2BAN}"
+    if ! install_ssh; then
+      warn "SSH hardening завершился с ошибкой — состояние не сохранено."
+      exit 1
+    fi
+    save_state
+    if [[ -n "${SSH_BACKUP_DIR:-}" && -d "${SSH_BACKUP_DIR:-}" ]]; then
+      chmod -R u=rwX,go= "${SSH_BACKUP_DIR}" 2>/dev/null || true
+    fi
+  fi
+
+  if [[ "$INCUS_INSTALL" == "1" ]]; then
+    if ! install_incus; then
+      warn "Установка Incus завершилась с ошибкой."
+      exit 1
+    fi
+  fi
+
+  if [[ "$SSH_HARDENING" != "1" && "$MANAGE_FIREWALL" == "1" ]]; then
+    local -a base_fw_ssh_ports=()
+    local base_fw_port
+    while read -r base_fw_port; do
+      if [[ -n "$base_fw_port" ]]; then base_fw_ssh_ports+=("$base_fw_port"); fi
+    done < <(ssh_ports)
+    if ! apply_firewall "${base_fw_ssh_ports[@]}"; then
+      warn "Настройка nftables завершилась с ошибкой."
+      exit 1
+    fi
+  fi
+
+  configure_terminal_prompt
+  configure_swap
+  configure_swappiness
+  configure_sysctl_tuning
+  configure_auto_updates
+  configure_ntp
+  configure_locale_and_timezone
+  print_setup_summary
+  if [[ "$DRY_RUN" != "1" ]]; then
+    printf '\n%sДля применения всех изменений необходима перезагрузка сервера:%s\n' "$C_BOLD" "$C_RESET"
+    printf '  sudo reboot\n'
+  fi
+}
+
+main "$@"
