@@ -13,7 +13,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION="1.0.0"
+SCRIPT_VERSION="1.1.0"
 
 STATE_DIR="/etc/debian13-nftables-settings"
 PORTS_FILE="${STATE_DIR}/ports.conf"
@@ -40,7 +40,11 @@ usage() {
 debian13-nftables-settings.sh — управление nftables для Debian 13
 
 Использование:
-  sudo bash debian13-nftables-settings.sh <команда> [аргументы]
+  sudo bash debian13-nftables-settings.sh                 # интерактивное меню
+  sudo bash debian13-nftables-settings.sh <команда> ...   # CLI для автоматизации
+
+Интерактивный режим:
+  menu, interactive                   Открыть меню (также без аргументов)
 
 Порты:
   open <port>[/tcp|udp] [tcp|udp]    Открыть входящий порт (по умолчанию tcp)
@@ -58,6 +62,7 @@ debian13-nftables-settings.sh — управление nftables для Debian 13
   status      Показать состояние таблиц, портов и пробросов
 
 Примеры:
+  sudo bash debian13-nftables-settings.sh              # меню с подсказками
   sudo bash debian13-nftables-settings.sh open 8080
   sudo bash debian13-nftables-settings.sh open 443/tcp
   sudo bash debian13-nftables-settings.sh open 51820/udp
@@ -77,7 +82,7 @@ debian13-nftables-settings.sh — управление nftables для Debian 13
   - Таблица Incus inet incus не изменяется. Для проброса нужен включённый
     forwarding и доступный маршрут до внутреннего IP Incus.
   - Внешний интерфейс для проброса определяется по default route; при
-    нескольких маршрутах укажите --iface явно.
+    нескольких маршрутах укажите его в меню или через --iface.
 EOF
 }
 
@@ -571,17 +576,191 @@ cmd_status() {
   printf '  Include: %s\n' "$INCLUDE_FILE"
 }
 
+prompt_value() {
+  local prompt="$1" def="${2:-}" answer=""
+  if [[ -n "$def" ]]; then
+    read -r -p "${prompt} [${def}]: " answer || return 1
+    answer="${answer:-$def}"
+  else
+    read -r -p "${prompt}: " answer || return 1
+  fi
+  printf '%s' "$answer"
+}
+
+prompt_port_interactive() {
+  local prompt="$1" answer
+  while true; do
+    answer=$(prompt_value "$prompt") || return 1
+    if [[ "$answer" =~ ^[0-9]{1,5}$ ]] && (( 10#$answer >= 1 && 10#$answer <= 65535 )); then
+      printf '%s' "$((10#$answer))"
+      return 0
+    fi
+    warn "Введите целое число от 1 до 65535."
+  done
+}
+
+prompt_proto_interactive() {
+  local answer
+  while true; do
+    answer=$(prompt_value "Протокол (tcp/udp)" "tcp") || return 1
+    answer="${answer,,}"
+    if validate_proto "$answer"; then
+      printf '%s' "$answer"
+      return 0
+    fi
+    warn "Протокол должен быть tcp или udp."
+  done
+}
+
+prompt_target_interactive() {
+  local target tip tport
+  while true; do
+    target=$(prompt_value "IP:порт назначения (например 10.10.0.25:80)") || return 1
+    if [[ "$target" == *:*:* ]]; then
+      warn "IPv6-адрес назначения пока не поддерживается; введите IPv4."
+      continue
+    fi
+    if [[ "$target" != *:* ]]; then
+      warn "Формат должен быть IP:порт, например 10.10.0.25:80."
+      continue
+    fi
+    tip="${target%:*}"
+    tport="${target##*:}"
+    if ! validate_ipv4 "$tip"; then
+      warn "Некорректный IPv4-адрес назначения: ${tip}"
+      continue
+    fi
+    if ! tport=$(normalize_port "$tport"); then
+      warn "Некорректный порт назначения: ${target##*:}"
+      continue
+    fi
+    printf '%s:%s' "$tip" "$tport"
+    return 0
+  done
+}
+
+prompt_iface_interactive() {
+  local detected answer
+  detected=$(detect_wan_iface 2>/dev/null || true)
+  while true; do
+    answer=$(prompt_value "Внешний интерфейс" "$detected") || return 1
+    if validate_iface "$answer"; then
+      printf '%s' "$answer"
+      return 0
+    fi
+    warn "Интерфейс '${answer}' не найден. Укажите существующий внешний интерфейс."
+  done
+}
+
+menu_open_port() {
+  local port proto
+  port=$(prompt_port_interactive "Порт") || return 1
+  proto=$(prompt_proto_interactive) || return 1
+  ( cmd_open "$port" "$proto" )
+}
+
+menu_close_port() {
+  local port proto
+  ( cmd_ports )
+  port=$(prompt_port_interactive "Какой порт закрыть") || return 1
+  proto=$(prompt_proto_interactive) || return 1
+  ( cmd_close "$port" "$proto" )
+}
+
+menu_add_forward() {
+  local proto ext_port target iface
+  proto=$(prompt_proto_interactive) || return 1
+  ext_port=$(prompt_port_interactive "Внешний порт") || return 1
+  target=$(prompt_target_interactive) || return 1
+  iface=$(prompt_iface_interactive) || return 1
+  ( cmd_forward_add "$proto" "$ext_port" "$target" --iface "$iface" )
+}
+
+menu_del_forward() {
+  local proto ext_port iface
+  local -a args=()
+  ( cmd_forward_list )
+  load_forwards
+  if (( ${#FORWARDS[@]} == 0 )); then
+    info "Пробросов нет — удалять нечего."
+    return 0
+  fi
+  proto=$(prompt_proto_interactive) || return 1
+  ext_port=$(prompt_port_interactive "Внешний порт") || return 1
+  while true; do
+    iface=$(prompt_value "Интерфейс (Enter — удалить для всех интерфейсов)") || return 1
+    if [[ -z "$iface" ]] || validate_iface "$iface"; then break; fi
+    warn "Интерфейс '${iface}' не найден."
+  done
+  args=("$proto" "$ext_port")
+  if [[ -n "$iface" ]]; then args+=(--iface "$iface"); fi
+  ( cmd_forward_del "${args[@]}" )
+}
+
+press_enter() {
+  read -r -p "Нажмите Enter для продолжения..." || true
+}
+
+interactive_menu() {
+  require_root
+  require_nft
+  local choice
+  while true; do
+    printf '\n%s=== debian13-nftables-settings: меню ===%s\n' "$C_BOLD" "$C_RESET"
+    cat <<'EOF'
+  1) Открыть порт
+  2) Закрыть порт
+  3) Показать открытые порты
+  4) Добавить проброс порта (DNAT в сеть Incus)
+  5) Удалить проброс порта
+  6) Показать пробросы
+  7) Применить настройки и security-правила
+  8) Статус
+  0) Выход
+EOF
+    read -r -p "Выберите действие [0-8]: " choice || { printf '\n'; break; }
+    case "$choice" in
+      1) menu_open_port || true ;;
+      2) menu_close_port || true ;;
+      3) ( cmd_ports ) || true ;;
+      4) menu_add_forward || true ;;
+      5) menu_del_forward || true ;;
+      6) ( cmd_forward_list ) || true ;;
+      7) ( apply_settings && ok "security: правила безопасности включены" ) || true ;;
+      8) ( cmd_status ) || true ;;
+      0|q|Q|exit|выход) break ;;
+      *) warn "Нет такого пункта меню." ;;
+    esac
+    if [[ "$choice" == "0" || "$choice" == "q" || "$choice" == "Q" || "$choice" == "exit" || "$choice" == "выход" ]]; then
+      break
+    fi
+    press_enter
+  done
+}
+
 main() {
   local command="${1:-}"
   case "$command" in
-    ""|-h|--help)
+    "")
+      if [[ -t 0 && -t 1 ]]; then
+        interactive_menu
+      else
+        usage >&2
+        exit 2
+      fi
+      ;;
+    -h|--help)
       usage
-      [[ -n "$command" ]] || exit 2
       exit 0
       ;;
     --version)
       printf 'debian13-nftables-settings %s\n' "$SCRIPT_VERSION"
       exit 0
+      ;;
+    menu|interactive)
+      shift
+      [[ $# -eq 0 ]] || die "Команда ${command} не принимает аргументы"
+      interactive_menu
       ;;
     open) shift; cmd_open "$@" ;;
     close) shift; cmd_close "$@" ;;
