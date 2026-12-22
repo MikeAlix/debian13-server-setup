@@ -10,6 +10,8 @@
 #    - интерактивное создание /swapfile (размер в ГБ) и запись в /etc/fstab.
 #    - unattended-upgrades (security), NTP, sysctl security/network tuning
 #      и BBR (если поддерживается ядром).
+#    - journald с лимитом из диалога (по умолчанию 500M) и logrotate: daily,
+#      maxsize 10% лимита, rotate 7, compress; logrotate.timer каждые 6 часов.
 #    - nftables: собственная таблица inet debian13_setup, входящий default
 #      drop; таблица Incus inet incus не изменяется;
 #    - по желанию — установка Incus LTS 7.0 из репозитория Zabbly и btrfs-progs.
@@ -34,7 +36,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION="3.0.6"
+SCRIPT_VERSION="3.1.0"
 
 if [[ -t 1 ]]; then
   C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'
@@ -70,6 +72,10 @@ NO_SWAP=0
 SWAPFILE="/swapfile"
 AUTO_UPDATES=1
 TUNING=1
+LOG_LIMIT_GB="${LOG_LIMIT_GB:-0.5}"
+LOG_SIZE_ARG=""
+LOG_LIMIT_MB=""
+LOG_ROTATE_MAXSIZE_MB=""
 BASE_ONLY=0
 SSH_ONLY=0
 INCUS_INSTALL=0
@@ -128,6 +134,8 @@ usage() {
   --swap-size <GB>        Создать /swapfile указанного размера (1..128 ГБ)
                           без интерактивного вопроса (для автоматизации)
   --no-swap               Не создавать swapfile
+  --log-size <GB>         Лимит журнала journald в ГБ (0.1..100; по умолчанию
+                          0.5); maxsize logrotate = 10% лимита (10..500 МБ)
   --no-auto-updates       Не включать автоматические security-обновления
   --no-tuning             Не применять sysctl/BBR-тюнинг сети и ядра
   --no-locale-config      Не запускать интерактивные dpkg-reconfigure locales/tzdata
@@ -173,6 +181,11 @@ usage() {
     --swap-size <GB>; без него swapfile не создаётся;
   - включаются unattended-upgrades (security), NTP (systemd-timesyncd) и
     sysctl-тюнинг безопасности/сети (BBR — если поддерживается ядром);
+  - интерактивно запрашивается лимит логов в ГБ (0.1..100; по умолчанию 0.5;
+    без вопроса — --log-size <GB>). journald ограничивается этим объёмом
+    (файлы до 10% лимита/сутки, хранение 14 дней); logrotate настраивается
+    на daily, maxsize 10% лимита (10..500M), rotate 7 с сжатием, а
+    logrotate.timer запускается каждые 6 часов;
   - в интерактивном режиме предлагается установить Incus LTS 7.0 (по
     умолчанию — нет). Для неинтерактивной установки используйте --incus;
   - nftables: таблица inet debian13_setup с default deny на входящем трафике
@@ -231,6 +244,8 @@ parse_args() {
       --swap-size) [[ $# -ge 2 ]] || die "--swap-size требует значение (ГБ)"; SWAP_SIZE_ARG="$2"; shift 2 ;;
       --swap-size=*) SWAP_SIZE_ARG="${1#*=}"; shift ;;
       --no-swap) NO_SWAP=1; shift ;;
+      --log-size) [[ $# -ge 2 ]] || die "--log-size требует значение (ГБ)"; LOG_SIZE_ARG="$2"; shift 2 ;;
+      --log-size=*) LOG_SIZE_ARG="${1#*=}"; shift ;;
       --no-auto-updates) AUTO_UPDATES=0; shift ;;
       --no-tuning) TUNING=0; shift ;;
       --no-locale-config) SKIP_LOCALE_CONFIG=1; shift ;;
@@ -340,6 +355,60 @@ prompt_hostname() {
     printf '\n127.0.1.1 %s\n' "$answer" >> /etc/hosts || warn "Не удалось добавить имя хоста в /etc/hosts"
   fi
   ok "Имя хоста изменено: ${answer} (бэкап: ${backup_dir})"
+}
+
+set_log_limits_from_gb() {
+  local raw="${1//,/.}" mb max gb
+  [[ "$raw" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
+  mb=$(LC_ALL=C awk -v g="$raw" 'BEGIN { printf "%d", int(g * 1000 + 0.5) }') || return 1
+  [[ "$mb" =~ ^[0-9]+$ ]] || return 1
+  if (( mb < 100 || mb > 100000 )); then return 1; fi
+  gb=$(LC_ALL=C awk -v m="$mb" 'BEGIN { s = sprintf("%.3f", m / 1000); sub(/0+$/, "", s); sub(/\.$/, "", s); print s }') || return 1
+  LOG_LIMIT_GB="$gb"
+  LOG_LIMIT_MB="$mb"
+  max=$(( mb / 10 ))
+  if (( max < 10 )); then max=10; fi
+  if (( max > 500 )); then max=500; fi
+  LOG_ROTATE_MAXSIZE_MB="$max"
+  return 0
+}
+
+prompt_log_size() {
+  [[ "$BASE_SETUP" == "1" ]] || return 0
+  local dropin="/etc/systemd/journald.conf.d/99-debian13-server-setup.conf"
+  local cur_mb="" cur_gb="" answer=""
+
+  if [[ -n "$LOG_SIZE_ARG" ]]; then
+    if ! set_log_limits_from_gb "$LOG_SIZE_ARG"; then
+      die "Некорректный --log-size: ${LOG_SIZE_ARG} (ожидается от 0.1 до 100 ГБ)"
+    fi
+    return 0
+  fi
+
+  # При повторном запуске предлагаем текущий сохранённый лимит.
+  if [[ -f "$dropin" ]]; then
+    cur_mb=$(awk -F= '$1=="SystemMaxUse" {v=$2; sub(/M$/, "", v); print v; exit}' "$dropin" 2>/dev/null || true)
+    if [[ "$cur_mb" =~ ^[0-9]+$ ]] && (( cur_mb >= 100 && cur_mb <= 100000 )); then
+      cur_gb=$(LC_ALL=C awk -v m="$cur_mb" 'BEGIN { s = sprintf("%.3f", m / 1000); sub(/0+$/, "", s); sub(/\.$/, "", s); print s }') || true
+      if [[ -n "$cur_gb" ]]; then set_log_limits_from_gb "$cur_gb" || true; fi
+    fi
+  fi
+  if ! set_log_limits_from_gb "$LOG_LIMIT_GB"; then
+    LOG_LIMIT_GB="0.5"
+    set_log_limits_from_gb "$LOG_LIMIT_GB" || die "Не удалось вычислить лимит логов"
+  fi
+  if [[ "$DRY_RUN" == "1" || "$ASSUME_YES" == "1" || ! -t 0 ]]; then
+    return 0
+  fi
+
+  while true; do
+    read -r -p "Лимит логов в ГБ (journald, 0.1–100) [${LOG_LIMIT_GB}]: " answer || true
+    answer="${answer:-$LOG_LIMIT_GB}"
+    if set_log_limits_from_gb "$answer"; then break; fi
+    warn "Некорректный объём. Введите число от 0.1 до 100 ГБ, например 0.5 или 1."
+  done
+  info "Лимит логов: ${LOG_LIMIT_MB} МБ; maxsize logrotate/journald: ${LOG_ROTATE_MAXSIZE_MB} МБ"
+  return 0
 }
 
 prompt_admin_username() {
@@ -507,7 +576,7 @@ install_base_packages() {
   info "Установка базовых пакетов и утилит..."
   local -a pkgs=(openssh-server openssh-client sudo iproute2 net-tools nftables ca-certificates curl openssl util-linux)
   if [[ "$BASE_SETUP" == "1" ]]; then
-    pkgs+=(mc nano htop systemd-timesyncd locales tzdata)
+    pkgs+=(mc nano htop logrotate systemd-timesyncd locales tzdata)
     if [[ "$AUTO_UPDATES" == "1" ]]; then
       pkgs+=(unattended-upgrades)
     fi
@@ -1007,6 +1076,165 @@ configure_ntp() {
   fi
 }
 
+configure_logging() {
+  if [[ "$BASE_SETUP" != "1" ]]; then return 0; fi
+  local journald_dropin="/etc/systemd/journald.conf.d/99-debian13-server-setup.conf"
+  local logrotate_conf="/etc/logrotate.conf"
+  local logrotate_rsyslog="/etc/logrotate.d/rsyslog"
+  local logrotate_timer_dropin="/etc/systemd/system/logrotate.timer.d/10-debian13-server-setup.conf"
+
+  if [[ -z "$LOG_LIMIT_MB" || -z "$LOG_ROTATE_MAXSIZE_MB" ]]; then
+    if ! set_log_limits_from_gb "$LOG_LIMIT_GB"; then
+      LOG_LIMIT_GB="0.5"
+      set_log_limits_from_gb "$LOG_LIMIT_GB" || { warn "Логи: не удалось вычислить лимит"; return 1; }
+    fi
+  fi
+
+  if [[ "$DRY_RUN" == "1" ]]; then
+    ok "Логи dry-run: journald ≤${LOG_LIMIT_MB}M (файлы до ${LOG_ROTATE_MAXSIZE_MB}M/сутки, хранение 14 дней); logrotate — daily, maxsize ${LOG_ROTATE_MAXSIZE_MB}M, rotate 7, compress; таймер каждые 6 часов"
+    return 0
+  fi
+
+  info "Настройка journald и logrotate (лимит журнала ${LOG_LIMIT_MB}M, частая ротация)..."
+  local backup_dir
+  backup_dir="${BACKUP_DIR}/logging-$(date +%Y%m%d-%H%M%S)"
+  local f backup_needed=0
+  for f in "$journald_dropin" "$logrotate_conf" "$logrotate_rsyslog" "$logrotate_timer_dropin"; do
+    [[ -f "$f" ]] || continue
+    if ! grep -qF '# Managed by debian13-server-setup.sh' "$f" 2>/dev/null; then
+      backup_needed=1
+      break
+    fi
+  done
+  if [[ "$backup_needed" == "1" ]]; then
+    if ! mkdir -p "$backup_dir"; then
+      warn "Логи: не удалось создать резервную копию ${backup_dir} — конфигурации не изменяю"
+      return 1
+    fi
+    for f in "$journald_dropin" "$logrotate_conf" "$logrotate_rsyslog" "$logrotate_timer_dropin"; do
+      [[ -f "$f" ]] || continue
+      if grep -qF '# Managed by debian13-server-setup.sh' "$f" 2>/dev/null; then continue; fi
+      if ! cp -a "$f" "${backup_dir}/$(printf '%s' "$f" | tr '/' '_')"; then
+        warn "Логи: не удалось сохранить ${f} в ${backup_dir} — конфигурации не изменяю"
+        return 1
+      fi
+    done
+    info "Логи: исходные конфигурации сохранены в ${backup_dir}"
+  fi
+
+  mkdir -p /etc/systemd/journald.conf.d
+  cat > "$journald_dropin" <<EOF
+# Managed by debian13-server-setup.sh
+[Journal]
+Storage=persistent
+SystemMaxUse=${LOG_LIMIT_MB}M
+SystemKeepFree=1G
+SystemMaxFileSize=${LOG_ROTATE_MAXSIZE_MB}M
+MaxFileSec=1day
+SystemMaxFiles=20
+MaxRetentionSec=14d
+EOF
+  chmod 644 "$journald_dropin"
+  if getent group systemd-journal >/dev/null 2>&1; then
+    install -d -m 2755 -g systemd-journal /var/log/journal 2>/dev/null || true
+  fi
+
+  mkdir -p /etc/logrotate.d
+  cat > "$logrotate_conf" <<EOF
+# Managed by debian13-server-setup.sh
+# Общие ограничения: ротация раз в сутки, при превышении ${LOG_ROTATE_MAXSIZE_MB}M, 7 архивных копий.
+daily
+rotate 7
+maxsize ${LOG_ROTATE_MAXSIZE_MB}M
+compress
+delaycompress
+dateext
+dateformat -%Y%m%d-%H%M%S
+missingok
+notifempty
+su root adm
+
+include /etc/logrotate.d
+
+wtmp btmp {
+    monthly
+    rotate 2
+    maxsize 10M
+    nocompress
+    nodateext
+    missingok
+    notifempty
+    create 0660 root utmp
+}
+EOF
+  chmod 644 "$logrotate_conf"
+
+  if [[ -f "$logrotate_rsyslog" ]]; then
+    cat > "$logrotate_rsyslog" <<EOF
+# Managed by debian13-server-setup.sh
+/var/log/syslog
+/var/log/mail.log
+/var/log/kern.log
+/var/log/auth.log
+/var/log/user.log
+/var/log/cron.log
+{
+    daily
+    rotate 7
+    maxsize ${LOG_ROTATE_MAXSIZE_MB}M
+    missingok
+    notifempty
+    compress
+    delaycompress
+    dateext
+    dateformat -%Y%m%d-%H%M%S
+    sharedscripts
+    postrotate
+        /usr/lib/rsyslog/rsyslog-rotate
+    endscript
+}
+EOF
+    chmod 644 "$logrotate_rsyslog"
+  fi
+
+  mkdir -p /etc/systemd/system/logrotate.timer.d
+  cat > "$logrotate_timer_dropin" <<'EOF'
+# Managed by debian13-server-setup.sh
+[Timer]
+OnCalendar=
+OnCalendar=*-*-* 00/6:00:00
+AccuracySec=15m
+Persistent=true
+EOF
+  chmod 644 "$logrotate_timer_dropin"
+
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload || true
+    if ! systemctl restart systemd-journald >/dev/null 2>&1; then
+      warn "Логи: не удалось перезапустить systemd-journald"
+    fi
+  fi
+  if command -v journalctl >/dev/null 2>&1; then
+    journalctl --vacuum-time=14d >/dev/null 2>&1 || true
+    journalctl --vacuum-size="${LOG_LIMIT_MB}M" >/dev/null 2>&1 || true
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl enable logrotate.timer >/dev/null 2>&1 || true
+    if ! systemctl restart logrotate.timer >/dev/null 2>&1; then
+      warn "Логи: не удалось включить/перезапустить logrotate.timer"
+    fi
+  fi
+  if command -v logrotate >/dev/null 2>&1; then
+    if logrotate -d "$logrotate_conf" >/dev/null 2>&1; then
+      ok "logrotate: конфигурация проверена (daily, maxsize ${LOG_ROTATE_MAXSIZE_MB}M, rotate 7, compress, каждые 6 часов)"
+    else
+      warn "logrotate: проверка logrotate -d завершилась с ошибкой — проверьте ${logrotate_conf}"
+    fi
+  fi
+  ok "Логи: journald ≤${LOG_LIMIT_MB}M/14d; logrotate — daily/maxsize ${LOG_ROTATE_MAXSIZE_MB}M/rotate 7/compress; таймер каждые 6 часов"
+  return 0
+}
+
 # ------------------------------ nftables ------------------------------------
 normalize_port_list() {
   local input="${1//,/ }" p n q dup
@@ -1354,13 +1582,28 @@ incus_status_summary() {
   printf '%s' "${ver:-установлен} (${svc})"
 }
 
+logging_status_summary() {
+  local dropin="/etc/systemd/journald.conf.d/99-debian13-server-setup.conf"
+  local maxuse="" maxsize=""
+  if [[ -f "$dropin" ]] \
+     && [[ -f /etc/logrotate.conf ]] \
+     && grep -qF '# Managed by debian13-server-setup.sh' /etc/logrotate.conf 2>/dev/null; then
+    maxuse=$(awk -F= '$1=="SystemMaxUse" {print $2; exit}' "$dropin" 2>/dev/null || true)
+    maxsize=$(awk -F= '$1=="SystemMaxFileSize" {print $2; exit}' "$dropin" 2>/dev/null || true)
+    printf '%s' "journald ≤${maxuse:-?}/14d; logrotate maxsize ${maxsize:-?}/rotate 7; timer 6ч"
+  else
+    printf '%s' "не настроены"
+  fi
+}
+
 show_ssh_status() {
-  local sshp rl f2b fw_state incus_state tcp_allowed udp_allowed cred
+  local sshp rl f2b fw_state incus_state logs_state tcp_allowed udp_allowed cred
   local sw_val pkg_state="" p ps1_ok="no" swap_summary cc auto_state ntp_state
   cred="${STATE_DIR}/admin-credentials.txt"
   load_firewall_state
   fw_state=$(firewall_status_summary)
   incus_state=$(incus_status_summary)
+  logs_state=$(logging_status_summary)
   tcp_allowed="${ALLOWED_TCP_PORTS:-нет}"
   udp_allowed="${ALLOWED_UDP_PORTS:-нет}"
   sshp=$(ssh_ports | tr '\n' ' ' | sed 's/ $//')
@@ -1402,6 +1645,7 @@ show_ssh_status() {
   printf '  Сеть/BBR:     %s\n' "${cc:-?}"
   printf '  Автообновления: %s\n' "$auto_state"
   printf '  NTP:          %s\n' "${ntp_state:-?}"
+  printf '  Логи:         %s\n' "$logs_state"
   if [[ -f "$cred" ]]; then
     printf '  Пароль админа: %s (600)\n' "$cred"
   fi
@@ -2167,11 +2411,12 @@ harden_ssh() {
 }
 
 print_setup_summary() {
-  local sshp rl f2b fw_state incus_state cred shown_user="root" sw_val pkg_state="" p ps1_ok="no" swap_summary cc auto_state ntp_state
+  local sshp rl f2b fw_state incus_state logs_state cred shown_user="root" sw_val pkg_state="" p ps1_ok="no" swap_summary cc auto_state ntp_state
   cred="${STATE_DIR}/admin-credentials.txt"
   load_firewall_state
   fw_state=$(firewall_status_summary)
   incus_state=$(incus_status_summary)
+  logs_state=$(logging_status_summary)
   sshp=$(ssh_ports | tr '\n' ' ' | sed 's/ $//')
   rl=$(sshd -T 2>/dev/null | awk '$1=="permitrootlogin"{print $2; exit}' || true)
   if service_active fail2ban && fail2ban-client status sshd >/dev/null 2>&1; then
@@ -2205,6 +2450,7 @@ print_setup_summary() {
     printf '  Сеть/BBR:      %s\n' "${cc:-?}"
     printf '  Автообновления: %s\n' "$auto_state"
     printf '  NTP:           %s\n' "${ntp_state:-?}"
+    printf '  Логи:          %s\n' "$logs_state"
   fi
   if [[ "$SSH_HARDENING" == "1" ]]; then
     shown_user="$ADMIN_USER"
@@ -2243,6 +2489,7 @@ print_setup_summary() {
       printf '  DRY-RUN:       tuning: %s; auto-updates: %s; NTP: on\n' \
         "$([[ "$TUNING" == "1" ]] && echo 'security/network/BBR' || echo 'off')" \
         "$([[ "$AUTO_UPDATES" == "1" ]] && echo 'on' || echo 'off')"
+      printf '  DRY-RUN:       логи: journald ≤%sM/14d; logrotate daily/maxsize %sM/rotate 7/compress, таймер каждые 6ч\n' "${LOG_LIMIT_MB:-500}" "${LOG_ROTATE_MAXSIZE_MB:-50}"
       if [[ "$INCUS_INSTALL" == "1" ]]; then
         printf '  DRY-RUN:       Incus: установить LTS 7.0 из репозитория Zabbly lts-7.0\n'
       else
@@ -2300,6 +2547,7 @@ main() {
   init_firewall_allowlist
   load_state
   prompt_hostname
+  prompt_log_size
   prompt_admin_username
   prompt_ssh_port_move
   prompt_incus_install
@@ -2340,6 +2588,7 @@ main() {
   configure_swappiness
   configure_sysctl_tuning
   configure_auto_updates
+  configure_logging
   configure_ntp
   configure_locale_and_timezone
   print_setup_summary

@@ -6,8 +6,9 @@
 `debian13-server-setup.sh` настраивает сервер Debian 13: обновляет уже
 установленные пакеты через `apt-get upgrade`, ставит базовые пакеты и
 утилиты (включая `net-tools` и `nftables`), терминал, swap, sysctl/BBR,
-автообновления, NTP, имя хоста, локаль/часовой пояс, SSH-доступ, fail2ban,
-входящий firewall на нативном nftables и по желанию устанавливает Incus LTS 7.0.
+автообновления, NTP, ограничение и ротацию логов, имя хоста, локаль/часовой
+пояс, SSH-доступ, fail2ban, входящий firewall на нативном nftables и по желанию
+устанавливает Incus LTS 7.0.
 
 Скрипт **не устанавливает VPN-протоколы и не меняет клиентские файлы**.
 
@@ -18,6 +19,7 @@
 - [Основные сценарии](#основные-сценарии)
 - [Ключевые опции](#ключевые-опции)
 - [Что делает базовая часть](#что-делает-базовая-часть)
+- [Логи: journald и logrotate](#логи-journald-и-logrotate)
 - [nftables](#nftables)
 - [SSH-hardening](#ssh-hardening)
 - [Incus LTS 7.0](#incus-lts-70)
@@ -51,18 +53,20 @@ sudo bash debian13-server-setup.sh
 
 1. Предлагает изменить имя хоста в `/etc/hostname` (с обновлением
    `/etc/hosts`; пустой ввод оставляет текущее значение).
-2. Спрашивает имя администратора (по умолчанию `debianuser` или значение из
+2. Спрашивает лимит логов в гигабайтах (`0.1–100`, по умолчанию `0.5` ГБ;
+   пустой ввод оставляет предложенное значение).
+3. Спрашивает имя администратора (по умолчанию `debianuser` или значение из
    состояния).
-3. Предлагает перенести SSH на другой порт и запросить новый порт. Если
+4. Предлагает перенести SSH на другой порт и запросить новый порт. Если
    согласиться, после успешной проверки входа старый порт закрывается, остаётся
    только новый.
-4. Спрашивает, установить ли Incus LTS 7.0 (по умолчанию — **нет**).
-5. Создаёт/проверяет администратора, проверяет вход на выбранном порту,
+5. Спрашивает, установить ли Incus LTS 7.0 (по умолчанию — **нет**).
+6. Создаёт/проверяет администратора, проверяет вход на выбранном порту,
    отключает прямой root-логин, настраивает fail2ban и nftables.
-6. Если выбран Incus — подключает официальный репозиторий Zabbly `lts-7.0`,
+7. Если выбран Incus — подключает официальный репозиторий Zabbly `lts-7.0`,
    устанавливает и запускает Incus 7.0.x LTS, добавляет администратора в
    группы `incus-admin` и `incus`.
-7. В конце запускает `dpkg-reconfigure locales` и `dpkg-reconfigure tzdata`
+8. В конце запускает `dpkg-reconfigure locales` и `dpkg-reconfigure tzdata`
    и выводит напоминание перезагрузить сервер:
 
    ```text
@@ -73,7 +77,9 @@ sudo bash debian13-server-setup.sh
 `--yes` отключает обычные подтверждения, но **не заменяет проверку входа
 администратора**: без известного пароля или рабочего локального ключа скрипт
 остановится, если явно не указан `--allow-unverified-ssh`. `--yes` также не
-устанавливает Incus: для этого нужен явный `--incus`.
+устанавливает Incus: для этого нужен явный `--incus`. В режиме `--yes` лимит
+логов берётся из текущей конфигурации, а при её отсутствии — `0.5` ГБ, если
+не передан `--log-size`.
 
 ## Основные сценарии
 
@@ -107,6 +113,9 @@ sudo bash debian13-server-setup.sh --no-incus
 # Дополнительно открыть TCP 443/8443 и UDP 443 в nftables
 sudo bash debian13-server-setup.sh --allow-tcp "443,8443" --allow-udp "443"
 
+# Задать лимит логов 1 ГБ без интерактивного вопроса
+sudo bash debian13-server-setup.sh --log-size 1
+
 # Без fail2ban
 sudo bash debian13-server-setup.sh --no-fail2ban
 
@@ -127,6 +136,7 @@ sudo bash debian13-server-setup.sh --dry-run
 | `--swappiness <0..100>` | Значение `vm.swappiness` (по умолчанию `1`) |
 | `--swap-size <GB>` | Создать `/swapfile` указанного размера (1..128 ГБ) без вопросов |
 | `--no-swap` | Не создавать swapfile |
+| `--log-size <GB>` | Лимит журнала journald в ГБ (`0.1–100`, по умолчанию `0.5`); без флага — интерактивный вопрос |
 | `--no-auto-updates` | Не включать `unattended-upgrades` |
 | `--no-tuning` | Не применять sysctl/BBR-тюнинг |
 | `--no-locale-config` | Не запускать интерактивные `dpkg-reconfigure locales/tzdata` |
@@ -144,7 +154,7 @@ sudo bash debian13-server-setup.sh --dry-run
 | `--allow-udp <ports>` | Добавить входящие UDP-порты в сохраняемый список nftables |
 | `--no-firewall` | Не настраивать nftables (не рекомендуется) |
 | `--dry-run` | Показать план, ничего не меняя |
-| `--list`, `--status` | Показать текущее состояние SSH, nftables, Incus и сервера |
+| `--list`, `--status` | Показать текущее состояние SSH, nftables, Incus, логов и сервера |
 | `-y`, `--yes` | Отвечать «да» на подтверждения с ответом «да» по умолчанию |
 | `-h`, `--help` | Справка |
 | `--version` | Версия |
@@ -157,8 +167,9 @@ sudo bash debian13-server-setup.sh --dry-run
    сохраняются (`--force-confold`).
 2. Устанавливает пакеты: `openssh-server`, `openssh-client`, `sudo`,
    `iproute2`, `net-tools`, `nftables`, `ca-certificates`, `curl`, `openssl`,
-   `util-linux`, `mc`, `nano`, `htop`, `systemd-timesyncd`, `locales`, `tzdata`,
-   `unattended-upgrades`; для SSH-hardening — `fail2ban`, `python3-systemd`.
+   `util-linux`, `mc`, `nano`, `htop`, `logrotate`, `systemd-timesyncd`,
+   `locales`, `tzdata`, `unattended-upgrades`; для SSH-hardening — `fail2ban`,
+   `python3-systemd`.
    Пакеты `incus` и `btrfs-progs` устанавливаются только при выборе Incus.
 3. Добавляет цветной `PS1` в `.bashrc` пользователей `root`, администратора
    и `/etc/skel/.bashrc` без дублирования.
@@ -170,14 +181,17 @@ sudo bash debian13-server-setup.sh --dry-run
    `--swap-size`.
 6. Включает `unattended-upgrades`, NTP (`systemd-timesyncd`), security/network
    sysctl и BBR + `fq`, если ядро поддерживает BBR.
-7. В интерактивном режиме предлагает изменить `/etc/hostname`, обновляет
+7. Настраивает journald с выбранным лимитом (по умолчанию 500 МБ) и logrotate
+   с ежедневной ротацией, `maxsize` 10% лимита (по умолчанию 50 МБ), семью
+   архивными копиями и сжатием; таймер logrotate запускается каждые 6 часов.
+8. В интерактивном режиме предлагает изменить `/etc/hostname`, обновляет
    запись `127.0.1.1` в `/etc/hosts` и сохраняет резервные копии в
    `/root/ssh-hardening-backups/hostname-*`.
-8. Настраивает nftables (см. раздел ниже) и включает `nftables.service`.
-9. В конце интерактивно запускает `dpkg-reconfigure locales` и
+9. Настраивает nftables (см. раздел ниже) и включает `nftables.service`.
+10. В конце интерактивно запускает `dpkg-reconfigure locales` и
    `dpkg-reconfigure tzdata`. Пропускает их при `--yes`, отсутствии TTY
    или с флагом `--no-locale-config`.
-10. Выводит напоминание о перезагрузке.
+11. Выводит напоминание о перезагрузке.
 
 ### Сетевые параметры sysctl
 
@@ -193,6 +207,101 @@ sudo bash debian13-server-setup.sh --dry-run
 - `tcp_bbr` добавляется в `/etc/modules-load.d/tcp_bbr.conf`, если BBR доступен.
 - `net.ipv4.ip_forward` скрипт не включает и маршрутизацию не настраивает:
   forwarding для своих сетей включает и обслуживает Incus.
+
+## Логи: journald и logrotate
+
+При установке скрипт спрашивает **лимит логов в гигабайтах**:
+`0.1–100`, по умолчанию `0.5` ГБ (500 МБ). В неинтерактивном режиме или с
+`--yes` берётся лимит из уже записанной конфигурации journald, а при её
+отсутствии — `0.5` ГБ, если не передан `--log-size <GB>`. При повторном
+запуске этот же лимит предлагается по умолчанию.
+
+Логи не отключаются: старые записи удаляются только при достижении лимита или
+срока хранения. Для выбранного лимита `N` МБ скрипт вычисляет размер одного
+файла `M` МБ: 10% от `N`, но не меньше 10 МБ и не больше 500 МБ. Для значения
+по умолчанию это `N=500`, `M=50`.
+
+### journald
+
+Создаётся drop-in
+`/etc/systemd/journald.conf.d/99-debian13-server-setup.conf`:
+
+Пример для значения по умолчанию `0.5` ГБ:
+
+```ini
+[Journal]
+Storage=persistent
+SystemMaxUse=500M
+SystemKeepFree=1G
+SystemMaxFileSize=50M
+MaxFileSec=1day
+SystemMaxFiles=20
+MaxRetentionSec=14d
+```
+
+- `Storage=persistent` — журнал хранится на диске в `/var/log/journal`.
+- `SystemMaxUse=<N>M` — выбранный лимит журнала systemd (`500M` для 0.5 ГБ).
+- `SystemKeepFree=1G` — дополнительно не занимать последний 1 ГБ диска.
+- `SystemMaxFileSize=<M>M` и `MaxFileSec=1day` — файл журнала ротируется при
+  достижении `M` МБ (`50M` по умолчанию) или раз в сутки.
+- `MaxRetentionSec=14d` и `SystemMaxFiles=20` — ограничивают срок и количество
+  файлов журнала.
+
+После записи конфигурации `systemd-journald` перезапускается, а старые записи
+сразу подрезаются через `journalctl --vacuum-time=14d` и
+`journalctl --vacuum-size=<N>M`.
+
+### logrotate
+
+Скрипт устанавливает `logrotate` и управляет `/etc/logrotate.conf`:
+
+- `daily` — проверка ротации раз в сутки, а не раз в неделю;
+- `maxsize <M>M` — досрочная ротация при превышении `M` МБ (`50M` по умолчанию);
+- `rotate 7` — хранить до семи архивных копий;
+- `compress` + `delaycompress` — сжимать архивы;
+- `dateext` + `dateformat -%Y%m%d-%H%M%S` — датировать архивы;
+- `missingok`, `notifempty`, `su root adm`;
+- `include /etc/logrotate.d` — подключать правила пакетов и сервисов.
+
+Для `wtmp`/`btmp` задана отдельная политика: `monthly`, `rotate 2`,
+`maxsize 10M`, без сжатия и dateext.
+
+Если в системе есть `/etc/logrotate.d/rsyslog`, он заменяется управляемой
+версией для `syslog`, `mail.log`, `kern.log`, `auth.log`, `user.log`,
+`cron.log` с теми же параметрами (`daily`, `rotate 7`, `maxsize <M>M`,
+`compress`) и штатным `postrotate /usr/lib/rsyslog/rsyslog-rotate`.
+
+Таймер `logrotate.timer` переопределяется через
+`/etc/systemd/system/logrotate.timer.d/10-debian13-server-setup.conf`:
+проверка запускается каждые 6 часов (`00/6:00:00`, `AccuracySec=15m`,
+`Persistent=true`), поэтому `maxsize` срабатывает чаще, чем раз в сутки.
+
+Исходные чужие версии изменяемых файлов сохраняются в
+`/root/ssh-hardening-backups/logging-*`. После записи конфигурация проверяется
+командой `logrotate -d /etc/logrotate.conf`.
+
+Выбранный лимит `N` МБ — лимит системного журнала journald, где собираются
+логи системы. Текстовые файлы в `/var/log` дополнительно ограничиваются
+правилами logrotate: размером одного лога, числом архивных копий и сжатием.
+
+### Проверка логов
+
+```bash
+# Фактический размер журнала и его конфигурация
+sudo journalctl --disk-usage
+sudo systemd-analyze cat-config systemd/journald.conf
+
+# Проверка конфигурации logrotate без реальной ротации
+sudo logrotate -d /etc/logrotate.conf
+
+# Активность и расписание таймера
+systemctl list-timers logrotate.timer --no-pager
+systemctl is-enabled logrotate.timer
+
+# Файлы логов и их размеры
+sudo ls -lh /var/log
+sudo du -sh /var/log/journal
+```
 
 ## nftables
 
@@ -497,6 +606,8 @@ sudo fail2ban-client status sshd
 - Бэкапы конфигурации SSH: `/root/ssh-hardening-backups/ssh-*`.
 - Бэкапы hostname/hosts: `/root/ssh-hardening-backups/hostname-*`.
 - Бэкап прежнего `/etc/nftables.conf`: `/root/ssh-hardening-backups/nftables-*`.
+- Бэкапы исходных конфигураций journald/logrotate:
+  `/root/ssh-hardening-backups/logging-*`.
 - Бэкапы старых источников apt Incus: `/root/ssh-hardening-backups/incus-apt-*`.
 - Повторный запуск не меняет пароль существующего администратора и
   перепроверяет порты/root/fail2ban.
