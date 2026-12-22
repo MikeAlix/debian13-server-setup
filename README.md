@@ -590,17 +590,19 @@ sudo nft list table inet incus
 
 При согласии скрипт:
 
-1. Определяет codename Debian и архитектуру. Для Debian 13 используется
-   `trixie-backports`.
+1. Определяет codename Debian. Для Debian 13 используется `trixie-backports`.
 2. Отключает сторонние apt-источники Incus, оставшиеся от прежних запусков,
    перемещая их в `/root/ssh-hardening-backups/incus-apt-*`.
-3. Если Debian backports ещё не подключён, создаёт
+3. Если Debian backports ещё не подключён (или уже создан этим скриптом),
+   записывает
    `/etc/apt/sources.list.d/debian13-server-setup-backports.sources` с
-   `Suites: trixie-backports`, компонентами
-   `main contrib non-free-firmware` и штатным ключом Debian
+   `Types: deb`, `URIs: http://deb.debian.org/debian`,
+   `Suites: trixie-backports`, `Components: main` и штатным ключом Debian
    `/usr/share/keyrings/debian-archive-keyring.gpg`.
-4. Выполняет `apt-get update`, проверяет, что кандидат `incus` — пакет
-   backports (версия содержит `~bpo`), и устанавливает:
+4. Выполняет `apt-get update`, находит версию `incus` именно в
+   `trixie-backports` через `apt-cache madison` (обычный `apt-cache policy`
+   без `-t` показывает кандидата из основного `trixie`, например `6.0.4`) и
+   устанавливает:
 
    ```bash
    apt-get install -y -t trixie-backports incus btrfs-progs

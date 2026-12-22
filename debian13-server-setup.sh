@@ -35,7 +35,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION="3.3.0"
+SCRIPT_VERSION="3.3.1"
 
 if [[ -t 1 ]]; then
   C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'
@@ -598,17 +598,15 @@ install_incus() {
 
   info "Установка Incus LTS 7.0 из Debian backports..."
   export DEBIAN_FRONTEND=noninteractive
-  local codename arch backports_suite backports_file backports_tmp
-  local f backup_apt_dir=""
+  local codename backports_suite backports_file backports_tmp
+  local f backup_apt_dir="" have_backports=0
   local candidate="" installed_pkg_ver="" incus_ver ready=0 existing_ver="" api_info=""
   local incus_group group_ok=0
-  local -a apt_files=()
 
   # shellcheck disable=SC1091
   codename=$(. /etc/os-release 2>/dev/null; printf '%s' "${VERSION_CODENAME:-}")
-  arch=$(dpkg --print-architecture 2>/dev/null || true)
-  if [[ ! "$codename" =~ ^[a-z0-9]+$ || ! "$arch" =~ ^[a-z0-9]+$ ]]; then
-    warn "Incus: не удалось определить codename Debian или архитектуру (codename='${codename}', arch='${arch}')"
+  if [[ ! "$codename" =~ ^[a-z0-9]+$ ]]; then
+    warn "Incus: не удалось определить codename Debian (codename='${codename}')"
     return 1
   fi
   backports_suite="${codename}-backports"
@@ -640,21 +638,22 @@ install_incus() {
     fi
   done
 
-  # Подключаем Debian backports, если он ещё не настроен в системе.
+  # Подключаем Debian backports, если он ещё не настроен в другом файле.
   for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
-    [[ -f "$f" ]] && apt_files+=("$f")
+    [[ -f "$f" && "$f" != "$backports_file" ]] || continue
+    if grep -Eq "(^|[[:space:]])${backports_suite}([[:space:]]|$)" "$f" 2>/dev/null; then
+      have_backports=1
+      break
+    fi
   done
-  if (( ${#apt_files[@]} == 0 )) \
-     || ! grep -Eq "(^|[[:space:]])${backports_suite}([[:space:]]|$)" "${apt_files[@]}" 2>/dev/null; then
+  if [[ -f "$backports_file" || "$have_backports" == "0" ]]; then
     backports_tmp=$(mktemp /etc/apt/sources.list.d/.debian-backports.XXXXXX) \
       || { warn "Incus: не удалось создать временный файл источника backports"; return 1; }
     if ! cat > "$backports_tmp" <<EOF
-Enabled: yes
 Types: deb
-URIs: https://deb.debian.org/debian
+URIs: http://deb.debian.org/debian
 Suites: ${backports_suite}
-Components: main contrib non-free-firmware
-Architectures: ${arch}
+Components: main
 Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
 EOF
     then
@@ -674,8 +673,11 @@ EOF
     warn "Incus: apt-get update с Debian backports завершился с ошибкой"
     return 1
   fi
-  candidate=$(apt-cache policy incus 2>/dev/null | awk '/Candidate:/ {print $2; exit}' || true)
-  if [[ -z "$candidate" || "$candidate" == "(none)" ]]; then
+  # apt-cache policy без -t показывает кандидата из основного trixie (6.x),
+  # поэтому ищем версию именно в trixie-backports через madison.
+  candidate=$(apt-cache madison incus 2>/dev/null \
+    | awk -v suite="$backports_suite" 'index($0, suite "/") {print $3; exit}' || true)
+  if [[ -z "$candidate" ]]; then
     warn "Incus: пакет incus не найден в ${backports_suite}"
     return 1
   fi
