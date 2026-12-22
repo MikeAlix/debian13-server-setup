@@ -12,9 +12,6 @@
 
 Скрипт **не меняет клиентские файлы**.
 
-Для повседневного управления портами и NAT-пробросами в репозитории есть
-отдельный companion-скрипт [`debian13-nftables-settings.sh`](./debian13-nftables-settings.sh).
-
 ## Содержание
 
 - [Требования](#требования)
@@ -24,7 +21,6 @@
 - [Что делает базовая часть](#что-делает-базовая-часть)
 - [Логи: journald и logrotate](#логи-journald-и-logrotate)
 - [nftables](#nftables)
-- [Управление портами и NAT](#управление-портами-и-nat)
 - [SSH-hardening](#ssh-hardening)
 - [Incus LTS 7.0](#incus-lts-70)
 - [fail2ban](#fail2ban)
@@ -316,11 +312,6 @@ sudo du -sh /var/log/journal
 временный файл, затем `nft -f /etc/nftables.conf` заменяет только
 `inet debian13_setup`.
 
-В конец `/etc/nftables.conf` добавляется
-`include "/etc/nftables.d/*.nft"`. Через него подключаются дополнительные
-правила, которыми управляет `debian13-nftables-settings.sh`; при перезапуске
-`nftables.service` они загружаются автоматически.
-
 Политика входящей цепочки:
 
 - `policy drop` для нового входящего трафика;
@@ -405,152 +396,6 @@ sudo ss -lntup
 
 Не используйте `nft flush ruleset` и не удаляйте таблицу `inet incus` вручную:
 это удалит правила Incus.
-
-## Управление портами и NAT
-
-[`debian13-nftables-settings.sh`](./debian13-nftables-settings.sh) — отдельный
-скрипт для открытия/закрытия портов, DNAT-проброса портов с внешнего
-интерфейса во внутреннюю сеть Incus и дополнительных правил безопасности.
-Он работает поверх таблицы `inet debian13_setup`, созданной
-`debian13-server-setup.sh`.
-
-Скрипт **не изменяет** таблицу Incus `inet incus` и не пересоздаёт базовую
-таблицу `inet debian13_setup`:
-
-- открытые порты добавляются отдельными `accept`-правилами в `input` базовой
-  таблицы с комментарием `d13ns-open:<port>/<proto>`; при удалении порта
-  удаляются только эти правила;
-- пробросы и security-правила находятся в собственной таблице
-  `inet debian13_settings`;
-- состояние хранится в `/etc/debian13-nftables-settings/`;
-- итоговый файл `/etc/nftables.d/90-debian13-settings.nft` подключается из
-  `/etc/nftables.conf` через `include "/etc/nftables.d/*.nft"` и переживает
-  перезагрузку. `debian13-server-setup.sh` уже добавляет этот include; для
-  старого конфига без него скрипт сам добавит строку, сохранив резервную копию.
-
-### Интерактивное меню
-
-Для обычной работы команды вводить не нужно — запустите скрипт без аргументов:
-
-```bash
-sudo bash debian13-nftables-settings.sh
-```
-
-Откроется меню:
-
-```text
-  1) Открыть порт
-  2) Закрыть порт
-  3) Показать открытые порты
-  4) Добавить проброс порта (DNAT в сеть Incus)
-  5) Удалить проброс порта
-  6) Показать пробросы
-  7) Применить настройки и security-правила
-  8) Статус
-  0) Выход
-```
-
-Выберите номер действия, после чего скрипт запросит данные по подсказкам:
-порт, протокол (`tcp`/`udp`), адрес и порт назначения, внешний интерфейс.
-Некорректный ввод не завершает скрипт — он попросит повторить. После
-выполнения действия меню остаётся открытым. То же меню можно открыть
-командой `menu` или `interactive`.
-
-### Открытие и закрытие портов
-
-Команды ниже нужны для автоматизации или запуска без диалога:
-
-```bash
-# TCP по умолчанию
-sudo bash debian13-nftables-settings.sh open 8080
-
-# Явный протокол
-sudo bash debian13-nftables-settings.sh open 443/tcp
-sudo bash debian13-nftables-settings.sh open 51820/udp
-
-# Закрыть порт, открытый этим скриптом
-sudo bash debian13-nftables-settings.sh close 8080
-sudo bash debian13-nftables-settings.sh close 51820/udp
-
-# Список дополнительных портов
-sudo bash debian13-nftables-settings.sh ports
-```
-
-`open`/`close` управляют только портами, открытыми через
-`debian13-nftables-settings.sh`. SSH-порты и порты, заданные через
-`--allow-tcp`/`--allow-udp` в `debian13-server-setup.sh`, остаются под
-управлением `debian13-server-setup.sh`.
-
-### Проброс портов через NAT (DNAT) в Incus
-
-Скрипт создаёт DNAT-правило в собственной таблице `inet debian13_settings`:
-трафик, пришедший на внешний интерфейс и внешний порт, перенаправляется на
-IPv4-адрес и порт внутри сети Incus. Цепочки и NAT-правила Incus не
-изменяются.
-
-```bash
-# TCP: внешний 8080 -> 10.10.0.25:80 (внутренний IP контейнера Incus)
-sudo bash debian13-nftables-settings.sh forward add tcp 8080 10.10.0.25:80
-
-# UDP с явным внешним интерфейсом
-sudo bash debian13-nftables-settings.sh forward add udp 51820 10.10.0.30:51820 --iface eth0
-
-# Список пробросов
-sudo bash debian13-nftables-settings.sh forward list
-
-# Удалить проброс внешнего порта
-sudo bash debian13-nftables-settings.sh forward del tcp 8080
-```
-
-Если `--iface` не указан, используется интерфейс маршрута по умолчанию
-(`default route`). Если таких маршрутов несколько, укажите внешний интерфейс
-явно. Поддерживается IPv4-адрес назначения; внутренний IP можно посмотреть
-через `sudo incus list`.
-
-Для проброса должны выполняться условия:
-
-- контейнер/ВМ Incus запущен и имеет указанный IPv4-адрес;
-- на сервере включён forwarding (его включает Incus) и есть маршрут до
-  внутренней сети;
-- внешний порт разрешён у провайдера/в security group;
-- базовый `input`/`forward` из `debian13-server-setup.sh` уже активен.
-
-### Правила безопасности
-
-При каждом `apply` (а также при `open`, `close`, `forward add/del`) в таблице
-`inet debian13_settings` включаются умеренные правила:
-
-- отбрасываются пакеты `ct state invalid`;
-- отбрасывается source spoofing с `127.0.0.0/8` и `::1`, пришедший не с
-  `loopback`;
-- отбрасываются NULL, XMAS, SYN+FIN и SYN+RST комбинации TCP-флагов;
-- ICMP и ICMPv6 echo-request ограничиваются до 5 запросов/сек (burst 10);
-  важные ICMP-ошибки, NDP и Router Advertisement не затрагиваются;
-- в `forward` отбрасываются только invalid-пакеты, forwarded-трафик Incus
-  не блокируется.
-
-```bash
-# Применить сохранённое состояние и security-правила
-sudo bash debian13-nftables-settings.sh apply
-
-# Явно применить security-правила (входят в apply)
-sudo bash debian13-nftables-settings.sh security
-
-# Статус таблиц, портов и пробросов
-sudo bash debian13-nftables-settings.sh status
-```
-
-Проверка:
-
-```bash
-sudo nft list table inet debian13_settings
-sudo nft list chain inet debian13_setup input | grep d13ns-open
-sudo nft list table inet incus
-```
-
-Скрипт требует пакет `nftables`, наличие базовой таблицы
-`inet debian13_setup` и запускается от root. Для справки:
-`sudo bash debian13-nftables-settings.sh --help`.
 
 ## SSH-hardening
 
@@ -766,9 +611,6 @@ sudo fail2ban-client status sshd
   `SSH_KEYS_ONLY`).
 - Состояние nftables: `/etc/ssh-hardening/firewall.env`
   (`ALLOWED_TCP_PORTS`, `ALLOWED_UDP_PORTS`).
-- Состояние дополнительных портов и DNAT-пробросов:
-  `/etc/debian13-nftables-settings/` и
-  `/etc/nftables.d/90-debian13-settings.nft`.
 - Бэкапы конфигурации SSH: `/root/ssh-hardening-backups/ssh-*`.
 - Бэкапы hostname/hosts: `/root/ssh-hardening-backups/hostname-*`.
 - Бэкап прежнего `/etc/nftables.conf`: `/root/ssh-hardening-backups/nftables-*`.
@@ -806,7 +648,6 @@ systemctl is-active incus
 ## Файлы
 
 - [`debian13-server-setup.sh`](./debian13-server-setup.sh) — этот скрипт.
-- [`debian13-nftables-settings.sh`](./debian13-nftables-settings.sh) — управление портами, DNAT-пробросами и security-правилами nftables.
 - [`README.md`](./README.md) — эта документация.
 - [`LICENSE`](./LICENSE) — лицензия MIT.
 
