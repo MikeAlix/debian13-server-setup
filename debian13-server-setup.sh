@@ -35,7 +35,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION="3.2.0"
+SCRIPT_VERSION="3.3.0"
 
 if [[ -t 1 ]]; then
   C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'
@@ -1470,6 +1470,9 @@ write_nftables_config() {
     done
     printf '    }\n'
     printf '}\n'
+    printf '\n'
+    printf '# Дополнительные правила: debian13-nftables-settings.sh\n'
+    printf 'include "/etc/nftables.d/*.nft"\n'
   } > "$path"
 }
 
@@ -1487,6 +1490,7 @@ apply_firewall() {
     warn "nft не найден — не могу применить firewall"
     return 1
   fi
+  install -d -m 755 /etc/nftables.d || { warn "nftables: не удалось создать /etc/nftables.d"; return 1; }
 
   discover_incus_bridges
   tmp=$(mktemp /etc/.nftables.conf.XXXXXX) || { warn "nftables: не удалось создать временный файл"; return 1; }
