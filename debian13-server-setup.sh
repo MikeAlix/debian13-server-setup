@@ -38,7 +38,7 @@ umask 077
 # иначе текущая SSH-сессия может оборваться посреди установки.
 export NEEDRESTART_MODE=l
 
-SCRIPT_VERSION="3.12.0"
+SCRIPT_VERSION="3.12.1"
 
 if [[ -t 1 ]]; then
   C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'
@@ -1766,7 +1766,7 @@ write_nftables_config() {
     printf '        # Служебный ICMP/ICMPv6. Для IPv6 принимаем весь ICMPv6:\n'
     printf '        # ошибки, ping, NDP (включая RS/RA) и MLD нужны для SLAAC/адресов.\n'
     printf '        icmp type { destination-unreachable, time-exceeded, parameter-problem, echo-request } accept\n'
-    printf '        icmpv6 accept\n\n'
+    printf '        meta l4proto ipv6-icmp accept\n\n'
     printf '        # DHCP-клиент на этом хосте (ответы сервера).\n'
     printf '        udp sport 67 udp dport 68 accept\n'
     printf '        udp sport 547 udp dport 546 accept\n\n'
