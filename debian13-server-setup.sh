@@ -35,7 +35,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION="3.5.0"
+SCRIPT_VERSION="3.6.0"
 
 if [[ -t 1 ]]; then
   C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'
@@ -197,7 +197,11 @@ usage() {
   - По умолчанию создаётся sudo-пользователь debianuser, root-логин по SSH
     отключается. Скрипт оставляет один текущий SSH-порт (на чистом сервере 22).
   - В интерактивном режиме скрипт спросит имя хоста для /etc/hostname, имя
-    администратора и предложит перенести SSH на другой порт.
+    администратора, предложит настроить вход по SSH-ключу (существующие ключи
+    или вставка публичного ключа) и перенести SSH на другой порт.
+    При выборе «только ключ» вход по ключу проверяется до отключения root;
+    если на сервере нет приватного ключа для локальной проверки, парольный
+    вход остаётся включённым, чтобы не заблокировать сервер.
     При согласии старый порт 22 отключается только после успешной проверки
     входа на новом порту; не забудьте открыть новый порт у провайдера.
   - Явный --ssh-ports заменяет порт; без него берётся значение из state.env
@@ -426,6 +430,113 @@ prompt_admin_username() {
     fi
     warn "Некорректное имя. Допустимы строчные латинские буквы, цифры, '_' и '-', не root."
   done
+}
+
+has_local_private_key() {
+  local key
+  for key in /root/.ssh/id_ed25519 /root/.ssh/id_rsa /root/.ssh/id_ecdsa; do
+    if [[ -f "$key" ]]; then return 0; fi
+  done
+  return 1
+}
+
+prompt_ssh_public_key() {
+  local key tmp
+  while true; do
+    read -r -p "Вставьте строку публичного SSH-ключа (Enter — отмена): " key || true
+    if [[ -z "$key" ]]; then
+      warn "Публичный ключ не добавлен."
+      return 1
+    fi
+    if [[ "$key" != ssh-* && "$key" != ecdsa-* && "$key" != sk-* ]]; then
+      warn "Ожидается одна строка публичного ключа (ssh-…, ecdsa-… или sk-…). Приватные ключи не вставляйте."
+      continue
+    fi
+    tmp=$(mktemp /tmp/server-setup-pubkey.XXXXXX) || {
+      warn "Не удалось создать временный файл для проверки ключа"
+      return 1
+    }
+    printf '%s\n' "$key" > "$tmp" || { rm -f "$tmp"; return 1; }
+    if ssh-keygen -l -f "$tmp" >/dev/null 2>&1; then
+      rm -f "$tmp"
+      ADMIN_PUBKEY="$key"
+      ok "Публичный SSH-ключ проверен"
+      return 0
+    fi
+    rm -f "$tmp"
+    warn "Некорректный публичный SSH-ключ. Введите одну строку вида ssh-ed25519 AAAA... [комментарий]."
+  done
+}
+
+prompt_ssh_key_auth() {
+  [[ "$SSH_HARDENING" == "1" ]] || return 0
+  [[ "$DRY_RUN" != "1" && "$ASSUME_YES" != "1" && -t 0 ]] || return 0
+  # Явно заданные CLI-флаги имеют приоритет и отключают интерактивный вопрос.
+  if [[ -n "$ADMIN_PUBKEY" || -n "$SSH_KEYS_ONLY_CLI" ]]; then return 0; fi
+
+  local admin_home="" existing_keys="" have_existing=0 default_answer="n" default_only="n" will_have_keys=0
+  admin_home=$(getent passwd "$ADMIN_USER" 2>/dev/null | cut -d: -f6 || true)
+  if [[ -z "$admin_home" ]]; then admin_home="/home/${ADMIN_USER}"; fi
+  if [[ -s "${admin_home}/.ssh/authorized_keys" ]]; then
+    have_existing=1
+    existing_keys="${admin_home}/.ssh/authorized_keys"
+  elif [[ -s /root/.ssh/authorized_keys ]]; then
+    have_existing=1
+    existing_keys="/root/.ssh/authorized_keys"
+  fi
+
+  if [[ "$SSH_KEYS_ONLY" == "1" ]]; then
+    info "Текущий режим SSH: вход только по ключу."
+  else
+    info "Текущий режим SSH: вход по паролю разрешён."
+  fi
+  if [[ "$SSH_KEYS_ONLY" == "1" || "$have_existing" == "1" ]]; then default_answer="y"; fi
+
+  if ! ask_yes_no "Настроить/подтвердить вход администратора ${ADMIN_USER} по SSH-ключу?" "$default_answer"; then
+    return 0
+  fi
+
+  if [[ "$have_existing" == "1" ]]; then
+    info "Найденные ключи: ${existing_keys}"
+    if ! ask_yes_no "Использовать существующие ключи?" "y"; then
+      prompt_ssh_public_key || true
+    fi
+  else
+    warn "Готовых SSH-ключей для ${ADMIN_USER} или root не найдено."
+    if ! prompt_ssh_public_key; then
+      warn "Без публичного ключа вход по ключу не настроить; режим пароля не меняю."
+      if [[ "$SSH_KEYS_ONLY" == "1" ]]; then
+        warn "Режим «только ключ» без ключа невозможен — включаю вход по паролю, чтобы не потерять доступ."
+        SSH_KEYS_ONLY=0
+      fi
+      return 0
+    fi
+  fi
+
+  if [[ -n "$ADMIN_PUBKEY" || "$have_existing" == "1" ]]; then will_have_keys=1; fi
+  if [[ "$will_have_keys" != "1" ]]; then
+    warn "Публичный ключ отсутствует — вход по ключу не включён."
+    return 0
+  fi
+
+  if [[ "$SSH_KEYS_ONLY" == "1" ]]; then default_only="y"; fi
+  if ask_yes_no "Отключить вход по паролю и разрешить только SSH-ключ?" "$default_only"; then
+    SSH_KEYS_ONLY=1
+  else
+    SSH_KEYS_ONLY=0
+  fi
+
+  if [[ "$SSH_KEYS_ONLY" == "1" ]] && ! has_local_private_key; then
+    warn "На этом сервере нет приватного ключа root — автоматически проверить вход по ключу с localhost нельзя."
+    warn "Чтобы не заблокировать сервер, оставляю вход по паролю включённым."
+    SSH_KEYS_ONLY=0
+    info "После проверки входа по ключу с клиента можно повторить запуск с --ssh-keys-only --allow-unverified-ssh или отключить пароль вручную."
+  elif [[ "$SSH_KEYS_ONLY" == "1" ]]; then
+    info "Режим только-ключ: вход по ключу будет проверен с localhost до отключения root; при ошибке изменения SSH будут откатаны."
+  else
+    info "Вход по ключу добавляется; вход по паролю остаётся включённым. Проверка входа выполнится по паролю."
+  fi
+  return 0
 }
 
 prompt_ssh_port_move() {
@@ -2591,6 +2702,7 @@ main() {
   prompt_hostname
   prompt_log_size
   prompt_admin_username
+  prompt_ssh_key_auth
   prompt_ssh_port_move
   prompt_incus_install
 
