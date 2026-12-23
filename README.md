@@ -324,8 +324,10 @@ sudo du -sh /var/log/journal
 Политика входящей цепочки:
 
 - `policy drop` для нового входящего трафика;
-- разрешены `loopback`, `established,related`, служебный ICMP/ICMPv6 (ошибки,
-  ping, NDP/RA), ответы DHCPv4/DHCPv6-клиенту;
+- разрешены `loopback`, `established,related`, служебный ICMP (ошибки, ping,
+  echo-request) и весь ICMPv6: ошибки, echo, NDP (включая Router Solicitation
+  и Advertisement) и MLD — это нужно для SLAAC и получения IPv6-адресов;
+  ответы DHCPv4/DHCPv6-клиенту;
 - разрешены TCP-порты SSH и дополнительные TCP-порты из сохраняемого списка;
 - разрешены дополнительные UDP-порты из сохраняемого списка;
 - для мостов Incus (`incusbr*`, а также обнаруженных exact-имён) разрешены
