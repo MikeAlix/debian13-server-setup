@@ -34,8 +34,11 @@
 
 set -Eeuo pipefail
 umask 077
+# Не позволяем needrestart автоматически перезапускать ssh/сеть во время apt:
+# иначе текущая SSH-сессия может оборваться посреди установки.
+export NEEDRESTART_MODE=l
 
-SCRIPT_VERSION="3.9.0"
+SCRIPT_VERSION="3.10.0"
 
 if [[ -t 1 ]]; then
   C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'
@@ -170,7 +173,7 @@ usage() {
 
 Базовая часть (по умолчанию):
   - apt-get update и apt-get upgrade -y для уже установленных пакетов
-    (неинтерактивно, NEEDRESTART_MODE=a); затем установка mc, nano, htop,
+    (неинтерактивно, NEEDRESTART_MODE=l — сервисы не перезапускаются); затем установка mc, nano, htop,
     net-tools, nftables и других базовых пакетов;
   - в конец /root/.bashrc (и .bashrc администратора, если он есть)
     добавляется цветной PS1;
@@ -809,7 +812,7 @@ install_base_packages() {
   export DEBIAN_FRONTEND=noninteractive
   info "Обновление списков и установленных пакетов (apt-get update && apt-get upgrade)..."
   apt-get update -y >/dev/null 2>&1 || die "apt-get update не удался"
-  NEEDRESTART_MODE=a apt-get upgrade -y \
+  NEEDRESTART_MODE=l apt-get upgrade -y \
     -o Dpkg::Options::="--force-confdef" \
     -o Dpkg::Options::="--force-confold" >/dev/null 2>&1 \
     || die "apt-get upgrade завершился с ошибкой"
