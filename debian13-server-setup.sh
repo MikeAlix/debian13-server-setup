@@ -38,7 +38,7 @@ umask 022
 # иначе текущая SSH-сессия может оборваться посреди установки.
 export NEEDRESTART_MODE=l
 
-SCRIPT_VERSION="3.14.0"
+SCRIPT_VERSION="3.14.1"
 SETUP_ERRORS=0
 
 if [[ -t 1 ]]; then
@@ -1810,6 +1810,8 @@ snapshot_public_listeners() {
       gsub(/^\[/,"",addr); gsub(/\]$/,"",addr)
       sub(/%.*$/,"",addr)
       if (addr ~ /^127\./ || addr=="::1" || addr ~ /^::ffff:127\./) next
+      if (addr ~ /^fe80:/) next
+      if ($1=="udp" && (port=="67" || port=="68" || port=="546" || port=="547")) next
       if (port+0 < 1 || port+0 > 65535) next
       if ($1 != "tcp" && $1 != "udp") next
       print port "/" $1
