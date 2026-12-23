@@ -38,7 +38,7 @@ umask 077
 # иначе текущая SSH-сессия может оборваться посреди установки.
 export NEEDRESTART_MODE=l
 
-SCRIPT_VERSION="3.10.0"
+SCRIPT_VERSION="3.11.0"
 
 if [[ -t 1 ]]; then
   C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'
@@ -112,6 +112,7 @@ ADMIN_USER="debianuser"
 ADMIN_PASSWORD=""
 ADMIN_PUBKEY=""
 ADMIN_GENERATED_KEY=""
+GENERATED_SSH_KEY_NAME=""
 ADMIN_PASSWORD_SET=0
 ADMIN_PASSWORD_GENERATED=0
 SSH_PORTS=""
@@ -451,8 +452,20 @@ generated_user_key_path() {
   printf '%s/.ssh/id_ed25519' "$home"
 }
 
+current_generated_key_path() {
+  local candidate
+  for candidate in "${ADMIN_GENERATED_KEY:-}" "$(generated_user_key_path "$ADMIN_USER")" "${LEGACY_GENERATED_KEYS_DIR}/${ADMIN_USER}_ed25519"; do
+    if [[ -n "$candidate" && -s "$candidate" ]]; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
 migrate_legacy_generated_key() {
   local user="$ADMIN_USER" home dir key pub legacy_key legacy_pub
+  if [[ -n "${ADMIN_GENERATED_KEY:-}" && -f "$ADMIN_GENERATED_KEY" ]]; then return 0; fi
   home=$(admin_home_path "$user")
   dir="${home}/.ssh"
   key="${dir}/id_ed25519"
@@ -489,14 +502,45 @@ has_local_private_key() {
   return 1
 }
 
+validate_generated_key_name() {
+  local name="$1"
+  [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || return 1
+  [[ "$name" != *.pub ]] || return 1
+  return 0
+}
+
+prompt_generated_key_name() {
+  local home dir candidate name default_name="id_ed25519"
+  if [[ -n "${ADMIN_GENERATED_KEY:-}" ]]; then default_name="${ADMIN_GENERATED_KEY##*/}"; fi
+  home=$(admin_home_path "$ADMIN_USER")
+  dir="${home}/.ssh"
+  while true; do
+    read -r -p "Название ключа (файл в ~/.ssh, например swapl-proxy) [${default_name}]: " name || true
+    name="${name:-$default_name}"
+    if ! validate_generated_key_name "$name"; then
+      warn "Недопустимое имя. Разрешены латинские буквы, цифры, точка, '_' и '-', без пробелов и слэшей; имя не должно заканчиваться на .pub."
+      continue
+    fi
+    candidate="${dir}/${name}"
+    if [[ -f "${candidate}.pub" && ! -f "$candidate" ]]; then
+      warn "Файл ${candidate}.pub уже существует без приватного ключа — выберите другое имя."
+      continue
+    fi
+    GENERATED_SSH_KEY_NAME="$name"
+    if [[ -f "$candidate" ]]; then
+      info "Ключ ${candidate} уже существует — он будет проверен и использован."
+    fi
+    return 0
+  done
+}
+
 generate_admin_ssh_key() {
-  local user="$ADMIN_USER" home dir key pub legacy_key legacy_pub tmpdir comment owner_ready=0
+  local user="$ADMIN_USER" home dir key pub tmpdir comment owner_ready=0
+  local key_name="${GENERATED_SSH_KEY_NAME:-id_ed25519}"
   home=$(admin_home_path "$user")
   dir="${home}/.ssh"
-  key="${dir}/id_ed25519"
+  key="${dir}/${key_name}"
   pub="${key}.pub"
-  legacy_key="${LEGACY_GENERATED_KEYS_DIR}/${user}_ed25519"
-  legacy_pub="${legacy_key}.pub"
 
   if ! mkdir -p "$home" "$dir"; then
     warn "Не удалось создать ${dir}"
@@ -505,23 +549,17 @@ generate_admin_ssh_key() {
   chmod 700 "$dir" 2>/dev/null || true
   if id "$user" >/dev/null 2>&1; then owner_ready=1; fi
 
-  # Переносим ключ из старого каталога /etc/ssh-hardening/generated-keys.
-  if [[ ! -f "$key" && -f "$legacy_key" ]]; then
-    if mv -f "$legacy_key" "$key"; then
-      if [[ -s "$legacy_pub" ]]; then mv -f "$legacy_pub" "$pub" 2>/dev/null || true; fi
-      info "Ключ перенесён из ${legacy_key} в ${key}"
-    else
-      warn "Не удалось перенести старый ключ ${legacy_key} в ${key}"
-      return 1
-    fi
-  fi
-
   if [[ -f "$key" && ! -s "$pub" ]]; then
     if ssh-keygen -y -f "$key" > "$pub" 2>/dev/null; then
       chmod 644 "$pub" 2>/dev/null || true
     else
-      rm -f "$key" "$pub"
+      warn "Файл ${key} существует, но не является корректным приватным ключом SSH — выберите другое имя."
+      return 1
     fi
+  fi
+  if [[ -s "$pub" && ! -f "$key" ]]; then
+    warn "Файл ${pub} уже существует без приватного ключа — выберите другое имя."
+    return 1
   fi
   if [[ -f "$key" && -s "$pub" ]]; then
     chmod 600 "$key" 2>/dev/null || true
@@ -537,12 +575,12 @@ generate_admin_ssh_key() {
 
   tmpdir=$(mktemp -d "${dir}/.keygen.XXXXXX") || { warn "Не удалось создать временный каталог для ssh-keygen"; return 1; }
   comment="${user}@$(hostname 2>/dev/null || echo debian)"
-  if ! ssh-keygen -q -t ed25519 -N '' -C "$comment" -f "${tmpdir}/id_ed25519"; then
+  if ! ssh-keygen -q -t ed25519 -N '' -C "$comment" -f "${tmpdir}/key"; then
     rm -rf "$tmpdir"
     warn "ssh-keygen не смог сгенерировать ключ"
     return 1
   fi
-  if ! cp "${tmpdir}/id_ed25519" "$key" || ! cp "${tmpdir}/id_ed25519.pub" "$pub"; then
+  if ! cp "${tmpdir}/key" "$key" || ! cp "${tmpdir}/key.pub" "$pub"; then
     rm -rf "$tmpdir"
     warn "Не удалось сохранить сгенерированный ключ в ${dir}"
     return 1
@@ -631,8 +669,13 @@ prompt_ssh_key_auth() {
 
   if [[ "$new_key_chosen" == "1" ]]; then
     if ask_yes_no "Сгенерировать новую пару ключей SSH (ed25519)?" "y"; then
-      if ! generate_admin_ssh_key; then
-        warn "Не удалось сгенерировать ключ — вставьте публичный ключ вручную."
+      if prompt_generated_key_name; then
+        if ! generate_admin_ssh_key; then
+          warn "Не удалось сгенерировать ключ — вставьте публичный ключ вручную."
+          prompt_ssh_public_key || true
+        fi
+      else
+        warn "Не удалось выбрать имя ключа — вставьте публичный ключ вручную."
         prompt_ssh_public_key || true
       fi
     else
@@ -775,6 +818,15 @@ load_state() {
   SSH_KEYS_ONLY="${SSH_KEYS_ONLY:-0}"
   if [[ -n "$ADMIN_USER_ARG" ]]; then ADMIN_USER="$ADMIN_USER_ARG"; fi
   if [[ -n "$SSH_KEYS_ONLY_CLI" ]]; then SSH_KEYS_ONLY="$SSH_KEYS_ONLY_CLI"; fi
+  if [[ -n "${ADMIN_GENERATED_KEY:-}" ]]; then
+    local state_admin_home
+    state_admin_home=$(admin_home_path "$ADMIN_USER")
+    case "$ADMIN_GENERATED_KEY" in
+      "${state_admin_home}/.ssh/"*) ;;
+      *) ADMIN_GENERATED_KEY="" ;;
+    esac
+    if [[ -n "$ADMIN_GENERATED_KEY" && ! -f "$ADMIN_GENERATED_KEY" ]]; then ADMIN_GENERATED_KEY=""; fi
+  fi
   if [[ -n "$SSH_PORTS_ARG" ]]; then
     # Явный --ssh-ports полностью заменяет список портов.
     SSH_PORTS="$SSH_PORTS_ARG"
@@ -802,6 +854,7 @@ save_state() {
     printf 'ADMIN_USER=%q\n' "$ADMIN_USER"
     printf 'SSH_PORTS=%q\n' "$SSH_PORTS"
     printf 'SSH_KEYS_ONLY=%q\n' "$SSH_KEYS_ONLY"
+    printf 'ADMIN_GENERATED_KEY=%q\n' "${ADMIN_GENERATED_KEY:-}"
   } > "$tmp"
   chmod 600 "$tmp"
   mv -f "$tmp" "$STATE_FILE"
@@ -2287,7 +2340,7 @@ remove_legacy_managed_ssh_conf() {
 }
 
 create_admin_user() {
-  local user="$ADMIN_USER" home keys pass_state has_keys=0 p1 p2
+  local user="$ADMIN_USER" home keys pass_state has_keys=0 p1 p2 generated_key_file
   if [[ ! "$user" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
     die "Некорректное имя администратора: ${user}"
   fi
@@ -2318,11 +2371,12 @@ create_admin_user() {
   mkdir -p "${home}/.ssh"
   chmod 700 "${home}/.ssh"
   chown "$user:$user" "${home}/.ssh"
-  if [[ -f "${home}/.ssh/id_ed25519" ]]; then
-    chown "$user:$user" "${home}/.ssh/id_ed25519" "${home}/.ssh/id_ed25519.pub" 2>/dev/null || true
-    chmod 600 "${home}/.ssh/id_ed25519" 2>/dev/null || true
-    if [[ -f "${home}/.ssh/id_ed25519.pub" ]]; then chmod 644 "${home}/.ssh/id_ed25519.pub" 2>/dev/null || true; fi
-  fi
+  for generated_key_file in "${ADMIN_GENERATED_KEY:-}" "${home}/.ssh/id_ed25519"; do
+    [[ -n "$generated_key_file" && -f "$generated_key_file" ]] || continue
+    chown "$user:$user" "$generated_key_file" "${generated_key_file}.pub" 2>/dev/null || true
+    chmod 600 "$generated_key_file" 2>/dev/null || true
+    if [[ -f "${generated_key_file}.pub" ]]; then chmod 644 "${generated_key_file}.pub" 2>/dev/null || true; fi
+  done
   keys="${home}/.ssh/authorized_keys"
   if [[ -s /root/.ssh/authorized_keys && ! -s "$keys" ]]; then
     cp /root/.ssh/authorized_keys "$keys"
@@ -2465,6 +2519,9 @@ test_admin_key_login() {
   local -a keys=()
   generated_key=$(generated_user_key_path "$user")
   legacy_generated_key="${LEGACY_GENERATED_KEYS_DIR}/${user}_ed25519"
+  if [[ -n "${ADMIN_GENERATED_KEY:-}" && -f "$ADMIN_GENERATED_KEY" && "$ADMIN_GENERATED_KEY" != "$generated_key" ]]; then
+    keys+=("$ADMIN_GENERATED_KEY")
+  fi
   if [[ -f "$generated_key" ]]; then keys+=("$generated_key"); fi
   if [[ -f "$legacy_generated_key" ]]; then keys+=("$legacy_generated_key"); fi
   for k in /root/.ssh/id_ed25519 /root/.ssh/id_rsa /root/.ssh/id_ecdsa; do
@@ -2748,11 +2805,8 @@ harden_ssh() {
     info "SSH: активный порт(ы) — ${ports[*]}."
   fi
   local generated_key_display
-  generated_key_display=$(generated_user_key_path "$ADMIN_USER")
-  if [[ ! -s "$generated_key_display" && -s "${LEGACY_GENERATED_KEYS_DIR}/${ADMIN_USER}_ed25519" ]]; then
-    generated_key_display="${LEGACY_GENERATED_KEYS_DIR}/${ADMIN_USER}_ed25519"
-  fi
-  if [[ -s "$generated_key_display" ]]; then
+  generated_key_display=$(current_generated_key_path || true)
+  if [[ -n "$generated_key_display" ]]; then
     warn "Приватный ключ администратора: ${generated_key_display}"
     warn "Скопируйте его на клиент до выхода с сервера и проверьте вход по ключу в новой SSH-сессии."
   fi
@@ -2812,11 +2866,8 @@ print_setup_summary() {
     printf '  Root-логин:    %s\n' "${rl:-?}"
     printf '  fail2ban:      %s\n' "$f2b"
     local generated_key_display
-    generated_key_display=$(generated_user_key_path "$ADMIN_USER")
-    if [[ ! -s "$generated_key_display" && -s "${LEGACY_GENERATED_KEYS_DIR}/${ADMIN_USER}_ed25519" ]]; then
-      generated_key_display="${LEGACY_GENERATED_KEYS_DIR}/${ADMIN_USER}_ed25519"
-    fi
-    if [[ -s "$generated_key_display" ]]; then
+    generated_key_display=$(current_generated_key_path || true)
+    if [[ -n "$generated_key_display" ]]; then
       printf '  SSH-ключ:      %s (приватный, 600)\n' "$generated_key_display"
     fi
     if [[ -f "$cred" ]]; then
