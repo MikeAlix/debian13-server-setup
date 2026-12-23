@@ -86,7 +86,9 @@ sudo bash debian13-server-setup.sh
 остановится, если явно не указан `--allow-unverified-ssh`. `--yes` также не
 устанавливает Incus: для этого нужен явный `--incus`. В режиме `--yes` лимит
 логов берётся из текущей конфигурации, а при её отсутствии — `0.5` ГБ, если
-не передан `--log-size`.
+не передан `--log-size`. В режиме `--yes` при отсутствии swap создаётся
+`/swapfile` размером 2 ГБ, а при уже активном swap дополнительный файл не
+создаётся.
 
 ## Основные сценарии
 
@@ -139,7 +141,7 @@ sudo bash debian13-server-setup.sh --dry-run
 | Опция | Назначение |
 |---|---|
 | `--base-only`, `--no-ssh-hardening` | Только база: пакеты, PS1, swappiness, swap, sysctl, NTP; SSH/fail2ban не изменяет |
-| `--ssh-only` | Только SSH-hardening и nftables, без базовых пакетов, PS1, swap и tuning |
+| `--ssh-only` | Только SSH-hardening и nftables, без apt upgrade, PS1, swap и tuning (ставит минимальные openssh/sudo/nftables/iproute2) |
 | `--swappiness <0..100>` | Значение `vm.swappiness` (по умолчанию `1`) |
 | `--swap-size <GB>` | Создать `/swapfile` указанного размера (1..128 ГБ) без вопросов |
 | `--no-swap` | Не создавать swapfile |
@@ -151,7 +153,7 @@ sudo bash debian13-server-setup.sh --dry-run
 | `--admin-user <name>` | Имя sudo-пользователя (по умолчанию `debianuser`) |
 | `--admin-password <pass>` | Пароль администратора (иначе спросит или сгенерирует) |
 | `--admin-pubkey <key>` | Добавить публичный SSH-ключ администратору |
-| `--ssh-keys-only` | Отключить парольный вход (нужен рабочий ключ) |
+| `--ssh-keys-only` | Отключить SSH-вход по паролю (нужен рабочий ключ; пароль учётной записи для sudo/консоли задаётся) |
 | `--ssh-password-auth` | Разрешить парольный вход (отменить `--ssh-keys-only`) |
 | `--allow-unverified-ssh` | Явно разрешить отключение root, если вход администратора нельзя проверить автоматически |
 | `--no-fail2ban` / `--fail2ban` | Управление fail2ban (по умолчанию включён) |
@@ -246,20 +248,19 @@ sudo bash debian13-server-setup.sh --dry-run
 [Journal]
 Storage=persistent
 SystemMaxUse=500M
-SystemKeepFree=1G
 SystemMaxFileSize=50M
 MaxFileSec=1day
-SystemMaxFiles=20
+SystemMaxFiles=20  # рассчитывается; для 500M/50M получается 20
 MaxRetentionSec=14d
 ```
 
 - `Storage=persistent` — журнал хранится на диске в `/var/log/journal`.
 - `SystemMaxUse=<N>M` — выбранный лимит журнала systemd (`500M` для 0.5 ГБ).
-- `SystemKeepFree=1G` — дополнительно не занимать последний 1 ГБ диска.
 - `SystemMaxFileSize=<M>M` и `MaxFileSec=1day` — файл журнала ротируется при
   достижении `M` МБ (`50M` по умолчанию) или раз в сутки.
-- `MaxRetentionSec=14d` и `SystemMaxFiles=20` — ограничивают срок и количество
-  файлов журнала.
+- `MaxRetentionSec=14d` — ограничивает срок хранения; `SystemMaxFiles`
+  рассчитывается динамически из лимита и размера файла, чтобы лимит до 100 ГБ
+  не упирался в 20 файлов.
 
 После записи конфигурации `systemd-journald` перезапускается, а старые записи
 сразу подрезаются через `journalctl --vacuum-time=14d` и
@@ -280,10 +281,8 @@ MaxRetentionSec=14d
 Для `wtmp`/`btmp` задана отдельная политика: `monthly`, `rotate 2`,
 `maxsize 10M`, без сжатия и dateext.
 
-Если в системе есть `/etc/logrotate.d/rsyslog`, он заменяется управляемой
-версией для `syslog`, `mail.log`, `kern.log`, `auth.log`, `user.log`,
-`cron.log` с теми же параметрами (`daily`, `rotate 7`, `maxsize <M>M`,
-`compress`) и штатным `postrotate /usr/lib/rsyslog/rsyslog-rotate`.
+Файл пакета `/etc/logrotate.d/rsyslog` скрипт не перезаписывает: сохраняются
+все его журналы (`daemon.log`, `debug`, `messages` и т. д.).
 
 Таймер `logrotate.timer` переопределяется через
 `/etc/systemd/system/logrotate.timer.d/10-debian13-server-setup.conf`:
@@ -425,7 +424,9 @@ sudo ss -lntup
    `--admin-password` включает парольный вход, если в этом же запуске не
    указан `--ssh-keys-only`. При интерактивном вводе и несовпадении пароля
    скрипт выводит предупреждение и просит ввести пару заново, не завершая
-   работу.
+   работу. Даже при `--ssh-keys-only` пароль учётной записи задаётся (или
+   генерируется): он нужен для `sudo` и входа через консоль, хотя SSH-вход по
+   паролю остаётся отключённым.
 4. Оставляет один SSH-порт. На чистом сервере это текущий `22`; интерактивно
    можно перенести SSH на указанный порт (например, `2222`). Явный
    `--ssh-ports` заменяет порт. Старый порт закрывается в sshd и в nftables
@@ -607,7 +608,7 @@ sudo incus network list
 
 ## fail2ban
 
-`debian13-server-setup.sh` создаёт `/etc/fail2ban/jail.d/debian13-server-setup-ssh.conf`:
+`debian13-server-setup.sh` создаёт `/etc/fail2ban/jail.d/99-debian13-server-setup-ssh.conf`:
 
 - порт берётся из `sshd -T` (текущий SSH-порт);
 - `backend = systemd`;
@@ -636,7 +637,7 @@ sudo fail2ban-client get sshd findtime
 sudo fail2ban-client get sshd maxretry
 
 # Какой порт настроен и какой порт реально слушает sshd
-sudo grep -E '^port[[:space:]]*=' /etc/fail2ban/jail.d/debian13-server-setup-ssh.conf
+sudo grep -E '^port[[:space:]]*=' /etc/fail2ban/jail.d/99-debian13-server-setup-ssh.conf
 sudo sshd -T | awk '$1=="port"{print $2}'
 
 # Проверить действующую конфигурацию jail (port, journalmatch и т. д.)
