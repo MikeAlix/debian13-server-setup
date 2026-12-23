@@ -1681,9 +1681,10 @@ EOF
 
 # ------------------------------ nftables ------------------------------------
 normalize_port_list() {
-  local input="${1//,/ }" p n q dup
-  local -a out=()
-  for p in $input; do
+  local input="${1//,/ }" p n
+  local -a out=() items=()
+  read -r -a items <<< "${input//$'\n'/ }"
+  for p in "${items[@]}"; do
     if [[ ! "$p" =~ ^[0-9]{1,5}$ ]]; then
       die "Некорректный порт: ${p} (ожидается 1..65535)"
     fi
@@ -1691,11 +1692,7 @@ normalize_port_list() {
     if (( n < 1 || n > 65535 )); then
       die "Некорректный порт: ${p} (ожидается 1..65535)"
     fi
-    dup=0
-    for q in "${out[@]:-}"; do
-      if [[ "$q" == "$n" ]]; then dup=1; break; fi
-    done
-    if [[ "$dup" == "0" ]]; then out+=("$n"); fi
+    out+=("$n")
   done
   if (( ${#out[@]} > 0 )); then
     printf '%s\n' "${out[@]}" | sort -nu | tr '\n' ' ' | sed 's/ $//'
@@ -1928,8 +1925,8 @@ write_nftables_config() {
 apply_firewall() {
   [[ "$MANAGE_FIREWALL" == "1" ]] || return 0
   local tcp_ports udp_ports tmp prev_file="" backup_file=""
-  tcp_ports=$(normalize_port_list "${ALLOWED_TCP_PORTS:-} $*")
-  udp_ports=$(normalize_port_list "${ALLOWED_UDP_PORTS:-}")
+  tcp_ports=$(normalize_port_list "${ALLOWED_TCP_PORTS:-} $*") || return 1
+  udp_ports=$(normalize_port_list "${ALLOWED_UDP_PORTS:-}") || return 1
 
   if [[ "$DRY_RUN" == "1" ]]; then
     ok "nftables dry-run: ${NFT_TABLE}; default deny incoming; TCP: ${tcp_ports:-—}; UDP: ${udp_ports:-—}; таблица Incus inet incus не изменяется"
@@ -3092,6 +3089,17 @@ configure_locale_and_timezone() {
   DEBIAN_FRONTEND=dialog dpkg-reconfigure tzdata || warn "dpkg-reconfigure tzdata завершился с ошибкой"
 }
 
+check_firewall_owner() {
+  [[ "$MANAGE_FIREWALL" == 1 && "$DRY_RUN" != 1 ]] || return 0
+  command -v flock >/dev/null || die "Для настройки nftables нужен flock (util-linux)."
+  exec 9>/run/debian13-nftables-settings.lock || die "Не удалось открыть блокировку nftables."
+  flock -n 9 || die "Другой процесс уже настраивает nftables."
+  if grep -qFx '# Managed by debian13-nftables-settings.sh' "$NFT_CONFIG" 2>/dev/null ||
+     nft list table inet debian13_settings >/dev/null 2>&1; then
+    die "Firewall уже управляется debian13-nftables-settings.sh. Заранее откройте нужные SSH-порты в нём и запустите настройку с --no-firewall."
+  fi
+}
+
 main() {
   parse_args "$@"
   validate_early_args
@@ -3108,6 +3116,7 @@ main() {
   fi
 
   check_os
+  check_firewall_owner
   install_base_packages
   init_firewall_allowlist
   load_state
