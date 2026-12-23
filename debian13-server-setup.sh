@@ -38,7 +38,7 @@ umask 077
 # иначе текущая SSH-сессия может оборваться посреди установки.
 export NEEDRESTART_MODE=l
 
-SCRIPT_VERSION="3.13.0"
+SCRIPT_VERSION="3.13.1"
 
 if [[ -t 1 ]]; then
   C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'
@@ -1289,16 +1289,14 @@ configure_swap() {
     die "Недостаточно места для ${SWAPFILE} ${size}G (свободно ~$(( avail_kb / 1024 / 1024 ))G на /)"
   fi
 
-  local old_swap=""
   if [[ "$recreate_active" == "1" ]]; then
     info "Swap: отключаю текущий ${SWAPFILE} и пересоздаю (${size}G)..."
     if ! swapoff "$SWAPFILE"; then
       die "Не удалось отключить ${SWAPFILE} (возможно, не хватает свободной памяти). Текущий swap не изменён."
     fi
-    old_swap="${SWAPFILE}.old.$$"
-    if ! mv -f "$SWAPFILE" "$old_swap"; then
+    if ! rm -f "$SWAPFILE"; then
       swapon "$SWAPFILE" 2>/dev/null || true
-      die "Не удалось сохранить резервную копию ${SWAPFILE}; старый swap возвращён."
+      die "Не удалось удалить старый ${SWAPFILE}; старый swap возвращён в работу."
     fi
   elif [[ -e "$SWAPFILE" ]]; then
     if [[ -t 0 && -z "$SWAP_SIZE_ARG" ]]; then
@@ -1327,18 +1325,7 @@ configure_swap() {
   fi
   if [[ "$create_ok" != "1" ]]; then
     rm -f "$SWAPFILE"
-    if [[ -n "$old_swap" && -f "$old_swap" ]]; then
-      if mv -f "$old_swap" "$SWAPFILE"; then
-        swapon "$SWAPFILE" 2>/dev/null || warn "Старый swap восстановлен в файле, но не включён — выполните: sudo swapon ${SWAPFILE}"
-        warn "Не удалось пересоздать ${SWAPFILE}; старый swap возвращён на место."
-      else
-        warn "Не удалось вернуть старый swap ${old_swap} на место — файл сохранён, восстановите вручную."
-      fi
-    fi
     die "Не удалось создать/включить ${SWAPFILE} (${size}G)"
-  fi
-  if [[ -n "$old_swap" ]]; then
-    rm -f "$old_swap" || warn "Не удалось удалить старую копию swap ${old_swap}"
   fi
   ls -lh "$SWAPFILE"
 
