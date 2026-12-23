@@ -38,7 +38,7 @@ umask 077
 # иначе текущая SSH-сессия может оборваться посреди установки.
 export NEEDRESTART_MODE=l
 
-SCRIPT_VERSION="3.12.1"
+SCRIPT_VERSION="3.13.0"
 
 if [[ -t 1 ]]; then
   C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'
@@ -134,7 +134,8 @@ usage() {
                           пакетов/prompt/swap)
   --swappiness <0..100>   Значение vm.swappiness (0..100; по умолчанию: 1;
                           без флага — интерактивный вопрос)
-  --swap-size <GB>        Создать /swapfile указанного размера (1..128 ГБ)
+  --swap-size <GB>        Создать /swapfile (1..128 ГБ); активный /swapfile
+                          пересоздаётся, если его размер отличается
                           без интерактивного вопроса (для автоматизации)
   --no-swap               Не создавать swapfile
   --log-size <GB>         Лимит журнала journald в ГБ (0.1..100; по умолчанию
@@ -180,8 +181,10 @@ usage() {
     добавляется цветной PS1;
   - /etc/sysctl.d/99-swappiness.conf с vm.swappiness = 1 и sysctl --system;
   - интерактивно предлагается создать /swapfile (размер в ГБ, по умолчанию 2);
-    запись добавляется в /etc/fstab. В неинтерактивном режиме используйте
-    --swap-size <GB>; без него swapfile не создаётся;
+    запись добавляется в /etc/fstab. Если /swapfile уже активен, можно
+    подтвердить его пересоздание с другим размером; с --swap-size <GB>
+    активный /swapfile пересоздаётся автоматически при отличии размера.
+    В неинтерактивном режиме без --swap-size новый swapfile не создаётся;
   - включаются unattended-upgrades (security), NTP (systemd-timesyncd) и
     sysctl-тюнинг безопасности/сети (BBR — если поддерживается ядром);
   - интерактивно запрашивается лимит логов в ГБ (0.1..100; по умолчанию 0.5;
@@ -1198,7 +1201,11 @@ configure_swap() {
 
   if [[ "$DRY_RUN" == "1" ]]; then
     if swapfile_active; then
-      ok "Swap dry-run: ${SWAPFILE} уже активен"
+      if [[ -n "$SWAP_SIZE_ARG" ]]; then
+        ok "Swap dry-run: ${SWAPFILE} уже активен; при --swap-size ${SWAP_SIZE_ARG}G будет пересоздан, если размер отличается"
+      else
+        ok "Swap dry-run: ${SWAPFILE} уже активен"
+      fi
     elif [[ -n "$SWAP_SIZE_ARG" ]]; then
       ok "Swap dry-run: создать ${SWAPFILE} ${SWAP_SIZE_ARG}G, mkswap/swapon, запись в /etc/fstab"
     else
@@ -1207,41 +1214,93 @@ configure_swap() {
     return 0
   fi
 
+  local size="" answer="" recreate_active=0 current_bytes=""
   if swapfile_active; then
-    info "Swap: ${SWAPFILE} уже активен ($(swapon --show --noheadings 2>/dev/null | awk -v f="$SWAPFILE" '$1==f {print $3}'))"
-    ensure_swap_in_fstab
-    return 0
-  fi
-
-  local size="" answer=""
-  if [[ -n "$SWAP_SIZE_ARG" ]]; then
-    size="$SWAP_SIZE_ARG"
-  else
-    if [[ ! -t 0 ]]; then
-      info "Swap: нет TTY для интерактивного выбора; используйте --swap-size <GB> (swapfile не создан)"
+    current_bytes=$(stat -c %s "$SWAPFILE" 2>/dev/null || true)
+    info "Swap: ${SWAPFILE} уже активен${current_bytes:+ (${current_bytes} байт)}"
+    if [[ -n "$SWAP_SIZE_ARG" ]]; then
+      size="$SWAP_SIZE_ARG"
+      if [[ "$size" =~ ^[0-9]+$ && "$current_bytes" =~ ^[0-9]+$ ]] \
+         && (( current_bytes == size * 1024 * 1024 * 1024 )); then
+        info "Swap: ${SWAPFILE} уже имеет размер ${size}G — пересоздание не требуется"
+        ensure_swap_in_fstab
+        return 0
+      fi
+      info "Swap: ${SWAPFILE} будет пересоздан под размер ${size}G"
+      recreate_active=1
+    elif [[ ! -t 0 ]]; then
+      info "Swap: ${SWAPFILE} уже активен; размер не изменяю (используйте --swap-size <GB>)"
+      ensure_swap_in_fstab
+      return 0
+    elif ask_yes_no "Swap: ${SWAPFILE} уже активен. Пересоздать с другим размером?" "n"; then
+      while true; do
+        read -r -p "Новый размер swapfile в ГБ (1..128) [${SWAP_DEFAULT_GB}]: " answer || true
+        answer="${answer:-$SWAP_DEFAULT_GB}"
+        if [[ "$answer" =~ ^[0-9]+$ ]] && (( answer >= 1 && answer <= 128 )); then
+          size="$answer"
+          break
+        fi
+        warn "Некорректный размер. Введите целое число от 1 до 128 ГБ."
+      done
+      if [[ "$current_bytes" =~ ^[0-9]+$ ]] \
+         && (( current_bytes == size * 1024 * 1024 * 1024 )); then
+        info "Swap: размер не изменился (${size}G) — оставляю текущий ${SWAPFILE}"
+        ensure_swap_in_fstab
+        return 0
+      fi
+      recreate_active=1
+    else
+      info "Swap: оставляю текущий ${SWAPFILE}"
+      ensure_swap_in_fstab
       return 0
     fi
-    if any_swap_active; then
-      if ! ask_yes_no "Swap уже активен. Создать дополнительный ${SWAPFILE}?" "n"; then
-        info "Swap: оставляю как есть"
-        return 0
-      fi
+  else
+    if [[ -n "$SWAP_SIZE_ARG" ]]; then
+      size="$SWAP_SIZE_ARG"
     else
-      if ! ask_yes_no "Создать swapfile ${SWAPFILE}?" "y"; then
-        info "Swap: пропущено"
+      if [[ ! -t 0 ]]; then
+        info "Swap: нет TTY для интерактивного выбора; используйте --swap-size <GB> (swapfile не создан)"
         return 0
       fi
+      if any_swap_active; then
+        if ! ask_yes_no "Swap уже активен. Создать дополнительный ${SWAPFILE}?" "n"; then
+          info "Swap: оставляю как есть"
+          return 0
+        fi
+      else
+        if ! ask_yes_no "Создать swapfile ${SWAPFILE}?" "y"; then
+          info "Swap: пропущено"
+          return 0
+        fi
+      fi
+      read -r -p "Размер swapfile в ГБ [${SWAP_DEFAULT_GB}]: " answer || true
+      answer="${answer:-$SWAP_DEFAULT_GB}"
+      size="$answer"
     fi
-    read -r -p "Размер swapfile в ГБ [${SWAP_DEFAULT_GB}]: " answer || true
-    answer="${answer:-$SWAP_DEFAULT_GB}"
-    size="$answer"
   fi
 
   if [[ ! "$size" =~ ^[0-9]+$ ]] || (( size < 1 || size > 128 )); then
     die "Некорректный размер swap: ${size} (ожидается целое 1..128 ГБ)"
   fi
 
-  if [[ -e "$SWAPFILE" ]]; then
+  local need_kb=$(( size * 1024 * 1024 )) avail_kb
+  avail_kb=$(df -Pk / | awk 'NR==2 {print $4}' 2>/dev/null || echo 0)
+  if [[ "$avail_kb" =~ ^[0-9]+$ ]] && (( avail_kb < need_kb )); then
+    die "Недостаточно места для ${SWAPFILE} ${size}G (свободно ~$(( avail_kb / 1024 / 1024 ))G на /)"
+  fi
+
+  local old_swap=""
+  if [[ "$recreate_active" == "1" ]]; then
+    info "Swap: отключаю текущий ${SWAPFILE} и пересоздаю (${size}G)..."
+    if ! swapoff "$SWAPFILE"; then
+      die "Не удалось отключить ${SWAPFILE} (возможно, не хватает свободной памяти). Текущий swap не изменён."
+    fi
+    old_swap="${SWAPFILE}.old.$$"
+    if ! mv -f "$SWAPFILE" "$old_swap"; then
+      swapon "$SWAPFILE" 2>/dev/null || true
+      die "Не удалось сохранить резервную копию ${SWAPFILE}; старый swap возвращён."
+    fi
+  elif [[ -e "$SWAPFILE" ]]; then
     if [[ -t 0 && -z "$SWAP_SIZE_ARG" ]]; then
       if ! ask_yes_no "Файл ${SWAPFILE} уже существует и не активен. Пересоздать?" "n"; then
         info "Swap: оставляю существующий ${SWAPFILE}"
@@ -1253,28 +1312,35 @@ configure_swap() {
     rm -f "$SWAPFILE"
   fi
 
-  local need_kb=$(( size * 1024 * 1024 )) avail_kb
-  avail_kb=$(df -Pk / | awk 'NR==2 {print $4}' 2>/dev/null || echo 0)
-  if [[ "$avail_kb" =~ ^[0-9]+$ ]] && (( avail_kb < need_kb )); then
-    die "Недостаточно места для ${SWAPFILE} ${size}G (свободно ~$(( avail_kb / 1024 / 1024 ))G на /)"
-  fi
-
   info "Создание ${SWAPFILE} (${size}G)..."
+  local create_ok=1
   if ! fallocate -l "${size}G" "$SWAPFILE" 2>/dev/null; then
     warn "fallocate не сработал — создаю файл через dd..."
-    dd if=/dev/zero of="$SWAPFILE" bs=1M count=$(( size * 1024 )) status=none \
-      || { rm -f "$SWAPFILE"; die "Не удалось создать ${SWAPFILE}"; }
+    if ! dd if=/dev/zero of="$SWAPFILE" bs=1M count=$(( size * 1024 )) status=none; then
+      create_ok=0
+    fi
   fi
-  chmod 600 "$SWAPFILE"
+  if [[ "$create_ok" == "1" ]]; then
+    if ! chmod 600 "$SWAPFILE" || ! mkswap "$SWAPFILE" >/dev/null || ! swapon "$SWAPFILE"; then
+      create_ok=0
+    fi
+  fi
+  if [[ "$create_ok" != "1" ]]; then
+    rm -f "$SWAPFILE"
+    if [[ -n "$old_swap" && -f "$old_swap" ]]; then
+      if mv -f "$old_swap" "$SWAPFILE"; then
+        swapon "$SWAPFILE" 2>/dev/null || warn "Старый swap восстановлен в файле, но не включён — выполните: sudo swapon ${SWAPFILE}"
+        warn "Не удалось пересоздать ${SWAPFILE}; старый swap возвращён на место."
+      else
+        warn "Не удалось вернуть старый swap ${old_swap} на место — файл сохранён, восстановите вручную."
+      fi
+    fi
+    die "Не удалось создать/включить ${SWAPFILE} (${size}G)"
+  fi
+  if [[ -n "$old_swap" ]]; then
+    rm -f "$old_swap" || warn "Не удалось удалить старую копию swap ${old_swap}"
+  fi
   ls -lh "$SWAPFILE"
-  if ! mkswap "$SWAPFILE" >/dev/null; then
-    rm -f "$SWAPFILE"
-    die "mkswap ${SWAPFILE} не удался"
-  fi
-  if ! swapon "$SWAPFILE"; then
-    rm -f "$SWAPFILE"
-    die "swapon ${SWAPFILE} не удался"
-  fi
 
   if grep -qE '^[[:space:]]*/swapfile[[:space:]]' /etc/fstab; then
     info "fstab: запись /swapfile уже есть"
@@ -1283,7 +1349,11 @@ configure_swap() {
   fi
 
   swapon -s
-  ok "Swap активен: ${SWAPFILE} (${size}G)"
+  if [[ "$recreate_active" == "1" ]]; then
+    ok "Swap пересоздан: ${SWAPFILE} (${size}G)"
+  else
+    ok "Swap активен: ${SWAPFILE} (${size}G)"
+  fi
 }
 
 configure_sysctl_tuning() {
@@ -2891,7 +2961,11 @@ print_setup_summary() {
       if [[ "$NO_SWAP" == "1" ]]; then
         printf '  DRY-RUN:       swap: отключён (--no-swap)\n'
       elif [[ -n "$SWAP_SIZE_ARG" ]]; then
-        printf '  DRY-RUN:       swap: создать /swapfile %sG + fstab\n' "$SWAP_SIZE_ARG"
+        if swapfile_active; then
+          printf '  DRY-RUN:       swap: /swapfile уже активен; --swap-size %sG пересоздаст его при отличии размера\n' "$SWAP_SIZE_ARG"
+        else
+          printf '  DRY-RUN:       swap: создать /swapfile %sG + fstab\n' "$SWAP_SIZE_ARG"
+        fi
       else
         printf '  DRY-RUN:       swap: интерактивный выбор размера (или --swap-size N)\n'
       fi
