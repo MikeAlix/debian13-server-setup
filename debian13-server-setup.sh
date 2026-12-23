@@ -35,7 +35,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION="3.6.0"
+SCRIPT_VERSION="3.7.0"
 
 if [[ -t 1 ]]; then
   C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'
@@ -91,6 +91,7 @@ STATE_DIR="/etc/ssh-hardening"
 STATE_FILE="${STATE_DIR}/state.env"
 FIREWALL_STATE_FILE="${STATE_DIR}/firewall.env"
 BACKUP_DIR="/root/ssh-hardening-backups"
+GENERATED_KEYS_DIR="/etc/ssh-hardening/generated-keys"
 SSH_BACKUP_DIR=""
 SSH_CONFIG_DIR="/etc/ssh/sshd_config.d"
 SSH_HARDENING_CONF="${SSH_CONFIG_DIR}/00-debian13-server-setup-hardening.conf"
@@ -107,6 +108,7 @@ NFT_TABLE="${NFT_TABLE_FAMILY} ${NFT_TABLE_NAME}"
 ADMIN_USER="debianuser"
 ADMIN_PASSWORD=""
 ADMIN_PUBKEY=""
+ADMIN_GENERATED_KEY=""
 ADMIN_PASSWORD_SET=0
 ADMIN_PASSWORD_GENERATED=0
 SSH_PORTS=""
@@ -197,8 +199,9 @@ usage() {
   - По умолчанию создаётся sudo-пользователь debianuser, root-логин по SSH
     отключается. Скрипт оставляет один текущий SSH-порт (на чистом сервере 22).
   - В интерактивном режиме скрипт спросит имя хоста для /etc/hostname, имя
-    администратора, предложит настроить вход по SSH-ключу (существующие ключи
-    или вставка публичного ключа) и перенести SSH на другой порт.
+    администратора, предложит настроить вход по SSH-ключу (существующие ключи,
+    вставка публичного ключа или автогенерация ed25519) и перенести SSH на
+    другой порт.
     При выборе «только ключ» вход по ключу проверяется до отключения root;
     если на сервере нет приватного ключа для локальной проверки, парольный
     вход остаётся включённым, чтобы не заблокировать сервер.
@@ -434,10 +437,57 @@ prompt_admin_username() {
 
 has_local_private_key() {
   local key
-  for key in /root/.ssh/id_ed25519 /root/.ssh/id_rsa /root/.ssh/id_ecdsa; do
-    if [[ -f "$key" ]]; then return 0; fi
+  for key in "${ADMIN_GENERATED_KEY:-}" "${GENERATED_KEYS_DIR}/${ADMIN_USER}_ed25519" /root/.ssh/id_ed25519 /root/.ssh/id_rsa /root/.ssh/id_ecdsa; do
+    if [[ -n "$key" && -f "$key" ]]; then return 0; fi
   done
   return 1
+}
+
+generate_admin_ssh_key() {
+  local user="$ADMIN_USER" dir="$GENERATED_KEYS_DIR" key pub tmpdir comment
+  key="${dir}/${user}_ed25519"
+  pub="${key}.pub"
+  if ! mkdir -p "$dir"; then
+    warn "Не удалось создать ${dir}"
+    return 1
+  fi
+  chmod 700 "$dir" 2>/dev/null || true
+
+  if [[ -f "$key" && ! -s "$pub" ]]; then
+    if ssh-keygen -y -f "$key" > "$pub" 2>/dev/null; then
+      chmod 644 "$pub" || true
+    else
+      rm -f "$key" "$pub"
+    fi
+  fi
+  if [[ -f "$key" && -s "$pub" ]]; then
+    ADMIN_GENERATED_KEY="$key"
+    ADMIN_PUBKEY=$(<"$pub")
+    info "Используется ранее сгенерированный ключ: ${key}"
+    return 0
+  fi
+
+  tmpdir=$(mktemp -d "${dir}/.keygen.XXXXXX") || { warn "Не удалось создать временный каталог для ssh-keygen"; return 1; }
+  comment="${user}@$(hostname 2>/dev/null || echo debian)"
+  if ! ssh-keygen -q -t ed25519 -N '' -C "$comment" -f "${tmpdir}/id_ed25519"; then
+    rm -rf "$tmpdir"
+    warn "ssh-keygen не смог сгенерировать ключ"
+    return 1
+  fi
+  if ! cp "${tmpdir}/id_ed25519" "$key" || ! cp "${tmpdir}/id_ed25519.pub" "$pub"; then
+    rm -rf "$tmpdir"
+    warn "Не удалось сохранить сгенерированный ключ в ${dir}"
+    return 1
+  fi
+  chmod 600 "$key" 2>/dev/null || true
+  chmod 644 "$pub" 2>/dev/null || true
+  rm -rf "$tmpdir"
+  ADMIN_GENERATED_KEY="$key"
+  ADMIN_PUBKEY=$(<"$pub")
+  ok "Сгенерирована новая пара SSH-ключей ed25519"
+  warn "Приватный ключ: ${key} (доступен только root, режим 600)"
+  warn "Скопируйте приватный ключ на клиент до выхода с сервера и проверьте вход в новой SSH-сессии."
+  return 0
 }
 
 prompt_ssh_public_key() {
@@ -474,7 +524,7 @@ prompt_ssh_key_auth() {
   # Явно заданные CLI-флаги имеют приоритет и отключают интерактивный вопрос.
   if [[ -n "$ADMIN_PUBKEY" || -n "$SSH_KEYS_ONLY_CLI" ]]; then return 0; fi
 
-  local admin_home="" existing_keys="" have_existing=0 default_answer="n" default_only="n" will_have_keys=0
+  local admin_home="" existing_keys="" have_existing=0 default_answer="n" default_only="n" will_have_keys=0 new_key_chosen=0
   admin_home=$(getent passwd "$ADMIN_USER" 2>/dev/null | cut -d: -f6 || true)
   if [[ -z "$admin_home" ]]; then admin_home="/home/${ADMIN_USER}"; fi
   if [[ -s "${admin_home}/.ssh/authorized_keys" ]]; then
@@ -499,27 +549,39 @@ prompt_ssh_key_auth() {
   if [[ "$have_existing" == "1" ]]; then
     info "Найденные ключи: ${existing_keys}"
     if ! ask_yes_no "Использовать существующие ключи?" "y"; then
-      prompt_ssh_public_key || true
+      new_key_chosen=1
     fi
   else
     warn "Готовых SSH-ключей для ${ADMIN_USER} или root не найдено."
-    if ! prompt_ssh_public_key; then
-      warn "Без публичного ключа вход по ключу не настроить; режим пароля не меняю."
-      if [[ "$SSH_KEYS_ONLY" == "1" ]]; then
-        warn "Режим «только ключ» без ключа невозможен — включаю вход по паролю, чтобы не потерять доступ."
-        SSH_KEYS_ONLY=0
+    new_key_chosen=1
+  fi
+
+  if [[ "$new_key_chosen" == "1" ]]; then
+    if ask_yes_no "Сгенерировать новую пару ключей SSH (ed25519)?" "y"; then
+      if ! generate_admin_ssh_key; then
+        warn "Не удалось сгенерировать ключ — вставьте публичный ключ вручную."
+        prompt_ssh_public_key || true
       fi
-      return 0
+    else
+      prompt_ssh_public_key || true
     fi
   fi
 
   if [[ -n "$ADMIN_PUBKEY" || "$have_existing" == "1" ]]; then will_have_keys=1; fi
   if [[ "$will_have_keys" != "1" ]]; then
-    warn "Публичный ключ отсутствует — вход по ключу не включён."
+    warn "Без публичного ключа вход по ключу не настроить; режим пароля не меняю."
+    if [[ "$SSH_KEYS_ONLY" == "1" ]]; then
+      warn "Режим «только ключ» без ключа невозможен — включаю вход по паролю, чтобы не потерять доступ."
+      SSH_KEYS_ONLY=0
+    fi
     return 0
   fi
 
   if [[ "$SSH_KEYS_ONLY" == "1" ]]; then default_only="y"; fi
+  if [[ -n "$ADMIN_GENERATED_KEY" && -f "$ADMIN_GENERATED_KEY" ]]; then
+    warn "Перед отключением пароля скопируйте приватный ключ ${ADMIN_GENERATED_KEY} на клиент — без него войти по SSH с клиента не получится."
+    warn "Ключ доступен только root; используйте текущую SSH-сессию или консоль сервера."
+  fi
   if ask_yes_no "Отключить вход по паролю и разрешить только SSH-ключ?" "$default_only"; then
     SSH_KEYS_ONLY=1
   else
@@ -2286,27 +2348,37 @@ test_admin_key_login() {
   local user="$1"
   shift
   local -a ports=("$@")
-  local key="" k rc=0 p
+  local generated_key="${GENERATED_KEYS_DIR}/${user}_ed25519"
+  local k key p key_ok
+  local -a keys=()
+  if [[ -f "$generated_key" ]]; then keys+=("$generated_key"); fi
   for k in /root/.ssh/id_ed25519 /root/.ssh/id_rsa /root/.ssh/id_ecdsa; do
-    if [[ -f "$k" ]]; then key="$k"; break; fi
+    if [[ -f "$k" ]]; then keys+=("$k"); fi
   done
-  if [[ -z "$key" ]]; then return 2; fi
+  if (( ${#keys[@]} == 0 )); then return 2; fi
   local log
   log=$(mktemp /tmp/server-setup-ssh-test.XXXXXX) \
     || { warn "Не удалось создать временный лог SSH-проверки"; return 2; }
-  for p in "${ports[@]}"; do
-    : > "$log"
-    if timeout 15 ssh -i "$key" -o BatchMode=yes -o IdentitiesOnly=yes \
-       -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
-       -o ConnectTimeout=5 -p "$p" "${user}@127.0.0.1" 'id -un' </dev/null >"$log" 2>&1; then
-      ok "SSH: вход по ключу ${user}@127.0.0.1:${p} проверен"
-    else
-      warn "SSH: вход по ключу ${user}@127.0.0.1:${p} не удался: $(tr '\n' ' ' < "$log" 2>/dev/null | tail -c 180)"
-      rc=1
+  for key in "${keys[@]}"; do
+    key_ok=1
+    for p in "${ports[@]}"; do
+      : > "$log"
+      if timeout 15 ssh -i "$key" -o BatchMode=yes -o IdentitiesOnly=yes \
+         -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+         -o ConnectTimeout=5 -p "$p" "${user}@127.0.0.1" 'id -un' </dev/null >"$log" 2>&1; then
+        ok "SSH: вход по ключу ${user}@127.0.0.1:${p} проверен (${key##*/})"
+      else
+        warn "SSH: вход по ключу ${key##*/} на порт ${p} не удался: $(tr '\n' ' ' < "$log" 2>/dev/null | tail -c 180)"
+        key_ok=0
+      fi
+    done
+    if [[ "$key_ok" == "1" ]]; then
+      rm -f "$log"
+      return 0
     fi
   done
   rm -f "$log"
-  return "$rc"
+  return 1
 }
 
 configure_fail2ban() {
@@ -2463,7 +2535,7 @@ harden_ssh() {
       test_rc=$?
     fi
     if [[ "$test_rc" == "2" ]]; then
-      warn "Не могу проверить вход по ключу: на сервере нет приватного ключа root."
+      warn "Не могу проверить вход по ключу: на сервере нет подходящего локального приватного ключа (root или сгенерированного)."
       if [[ "$ALLOW_UNVERIFIED_SSH" == "1" ]]; then
         warn "--allow-unverified-ssh: продолжаю без проверки входа; root-логин будет отключён."
         test_rc=0
@@ -2560,6 +2632,10 @@ harden_ssh() {
   else
     info "SSH: активный порт(ы) — ${ports[*]}."
   fi
+  if [[ -s "${GENERATED_KEYS_DIR}/${ADMIN_USER}_ed25519" ]]; then
+    warn "Приватный ключ администратора: ${GENERATED_KEYS_DIR}/${ADMIN_USER}_ed25519"
+    warn "Скопируйте его на клиент до выхода с сервера и проверьте вход по ключу в новой SSH-сессии."
+  fi
   return 0
 }
 
@@ -2615,6 +2691,9 @@ print_setup_summary() {
     printf '  SSH-порты:     %s\n' "${sshp:-?}"
     printf '  Root-логин:    %s\n' "${rl:-?}"
     printf '  fail2ban:      %s\n' "$f2b"
+    if [[ -s "${GENERATED_KEYS_DIR}/${ADMIN_USER}_ed25519" ]]; then
+      printf '  SSH-ключ:      %s (приватный, 600)\n' "${GENERATED_KEYS_DIR}/${ADMIN_USER}_ed25519"
+    fi
     if [[ -f "$cred" ]]; then
       printf '  Пароль админа: %s (600)\n' "$cred"
     fi
