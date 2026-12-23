@@ -35,7 +35,7 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION="3.8.0"
+SCRIPT_VERSION="3.9.0"
 
 if [[ -t 1 ]]; then
   C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'
@@ -1022,6 +1022,38 @@ add_ps1_to_bashrc() {
   chown "${target_user}:${target_user}" "$rc" 2>/dev/null || true
 }
 
+ensure_login_sources_bashrc() {
+  local target_user="$1" home_dir profile_file="" other_profile
+  home_dir=$(getent passwd "$target_user" | cut -d: -f6 || true)
+  if [[ -z "$home_dir" || ! -d "$home_dir" ]]; then return 0; fi
+  for profile_file in "${home_dir}/.bash_profile" "${home_dir}/.bash_login" "${home_dir}/.profile"; do
+    if [[ -f "$profile_file" ]]; then break; fi
+  done
+  if [[ ! -f "$profile_file" ]]; then
+    profile_file="${home_dir}/.profile"
+    touch "$profile_file" || return 0
+  fi
+  if grep -qE '(^|[[:space:]])(source|\.)[[:space:]]+.*\.bashrc' "$profile_file" 2>/dev/null; then
+    return 0
+  fi
+  # .bash_profile может подключать .profile, который сам подключает .bashrc.
+  if [[ "$profile_file" != "${home_dir}/.profile" ]]; then
+    other_profile="${home_dir}/.profile"
+    if grep -qE '(^|[[:space:]])(source|\.)[[:space:]]+.*\.profile' "$profile_file" 2>/dev/null \
+       && grep -qE '\.bashrc' "$other_profile" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  # shellcheck disable=SC2016
+  {
+    printf '\n# Managed by debian13-server-setup.sh: load .bashrc in login shells\n'
+    printf 'if [ -n "$BASH_VERSION" ] && [ -f "$HOME/.bashrc" ]; then\n'
+    printf '    . "$HOME/.bashrc"\n'
+    printf 'fi\n'
+  } >> "$profile_file"
+  chown "${target_user}:${target_user}" "$profile_file" 2>/dev/null || true
+}
+
 configure_terminal_prompt() {
   if [[ "$BASE_SETUP" != "1" ]]; then return 0; fi
   if [[ "$DRY_RUN" == "1" ]]; then
@@ -1029,8 +1061,10 @@ configure_terminal_prompt() {
     return 0
   fi
   add_ps1_to_bashrc root
+  ensure_login_sources_bashrc root
   if id "$ADMIN_USER" >/dev/null 2>&1; then
     add_ps1_to_bashrc "$ADMIN_USER"
+    ensure_login_sources_bashrc "$ADMIN_USER"
   fi
   if [[ -f /etc/skel/.bashrc ]] && ! grep -qxF "$PS1_LINE" /etc/skel/.bashrc 2>/dev/null; then
     printf '\n%s\n' "$PS1_LINE" >> /etc/skel/.bashrc

@@ -176,7 +176,8 @@ sudo bash debian13-server-setup.sh --dry-run
    `python3-systemd`.
    Пакеты `incus` и `btrfs-progs` устанавливаются только при выборе Incus.
 3. Добавляет цветной `PS1` в `.bashrc` пользователей `root`, администратора
-   и `/etc/skel/.bashrc` без дублирования.
+   и `/etc/skel/.bashrc` без дублирования, а также гарантирует, что login-профиль
+   (`.bash_profile`, `.bash_login` или `.profile`) подключает `.bashrc`.
 4. Пишет `/etc/sysctl.d/99-swappiness.conf` со значением `vm.swappiness`.
    Если swap не активен, выводит предупреждение.
 5. Интерактивно предлагает создать `/swapfile` (по умолчанию 2 ГБ) и
