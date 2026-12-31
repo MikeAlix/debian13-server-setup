@@ -16,6 +16,7 @@
 
 - [Требования](#требования)
 - [Быстрый старт](#быстрый-старт)
+- [Выбор отдельного действия](#выбор-отдельного-действия)
 - [Основные сценарии](#основные-сценарии)
 - [Ключевые опции](#ключевые-опции)
 - [Что делает базовая часть](#что-делает-базовая-часть)
@@ -44,6 +45,13 @@
 chmod +x debian13-server-setup.sh
 sudo bash debian13-server-setup.sh
 ```
+
+В интерактивном терминале без аргументов скрипт сначала показывает меню:
+можно выполнить полную настройку сервера по шагам или выбрать только одно
+действие (swap, Incus, журналирование, nftables и т. д.). Для неинтерактивного
+запуска и при указании других опций без `--action` поведение прежнее —
+выполняется полная настройка. Подробнее см.
+[Выбор отдельного действия](#выбор-отдельного-действия).
 
 Перед интерактивными вопросами скрипт выполняет `apt-get update` и
 `apt-get upgrade -y` для уже установленных пакетов в неинтерактивном режиме
@@ -89,6 +97,65 @@ sudo bash debian13-server-setup.sh
 не передан `--log-size`. В режиме `--yes` при отсутствии swap создаётся
 `/swapfile` размером 2 ГБ, а при уже активном swap дополнительный файл не
 создаётся.
+
+## Выбор отдельного действия
+
+При запуске без аргументов в интерактивном терминале открывается меню:
+
+```text
+ 1) Полная настройка сервера
+ 2) Только базовая настройка
+ 3) Только SSH-hardening и nftables
+ 4) Создать или изменить swapfile
+ 5) Установить Incus LTS 7.0
+ 6) Установить или обновить базовые пакеты
+ 7) Изменить имя хоста
+ 8) Настроить цветной PS1
+ 9) Настроить vm.swappiness
+10) Настроить sysctl/BBR-тюнинг
+11) Настроить автообновления
+12) Настроить NTP
+13) Настроить журналирование (journald/logrotate)
+14) Настроить nftables
+15) Настроить fail2ban
+16) Настроить locales и часовой пояс
+```
+
+То же действие можно выбрать из командной строки через
+`--action <имя>` (синоним `--only <имя>`):
+
+```bash
+# Только swapfile 4 ГБ
+sudo bash debian13-server-setup.sh --action swap --swap-size 4
+
+# Только Incus LTS 7.0 (без SSH-hardening и firewall)
+sudo bash debian13-server-setup.sh --action incus
+
+# Только журналирование с лимитом 1 ГБ
+sudo bash debian13-server-setup.sh --action logging --log-size 1
+
+# Только nftables с дополнительным TCP-портом
+sudo bash debian13-server-setup.sh --action firewall --allow-tcp 443
+
+# Только fail2ban для текущего/сохранённого SSH-порта
+sudo bash debian13-server-setup.sh --action fail2ban
+```
+
+Доступные имена: `full`, `base`, `ssh`, `packages`, `swap`, `incus`,
+`hostname`, `prompt`, `swappiness`, `tuning`, `auto-updates`, `ntp`,
+`logging`, `firewall`, `fail2ban`, `locale`. Для принудительного показа меню
+есть `--menu`.
+
+Отдельное действие выполняет **только выбранный шаг** и не запускает
+остальные: не меняет SSH, firewall, swap, пакеты и т. д., если это не
+требуется самому действию. Необходимые для шага пакеты устанавливаются
+автоматически (`util-linux` для swap, `logrotate` для логов, `nftables` для
+firewall и т. п.). Для действий `hostname`, `locale`, `swappiness` и `logging`
+интерактивный вопрос возможен только в TTY; в неинтерактивном режиме
+используйте параметры (`--log-size`, `--swappiness`) или запускайте
+интерактивно. `--action incus` добавляет существующего администратора из
+`state.env` (или `debianuser`) в группы Incus; `--action fail2ban` использует
+сохранённый или текущий SSH-порт.
 
 ## Основные сценарии
 
@@ -140,6 +207,8 @@ sudo bash debian13-server-setup.sh --dry-run
 
 | Опция | Назначение |
 |---|---|
+| `--action <name>`, `--only <name>` | Выполнить только одно действие (`full`, `base`, `ssh`, `packages`, `swap`, `incus`, `hostname`, `prompt`, `swappiness`, `tuning`, `auto-updates`, `ntp`, `logging`, `firewall`, `fail2ban`, `locale`) |
+| `--menu` | Принудительно показать интерактивное меню выбора действия |
 | `--base-only`, `--no-ssh-hardening` | Только база: пакеты, PS1, swappiness, swap, sysctl, NTP; SSH/fail2ban не изменяет |
 | `--ssh-only` | Только SSH-hardening и nftables, без apt upgrade, PS1, swap и tuning (ставит минимальные openssh/sudo/nftables/iproute2) |
 | `--swappiness <0..100>` | Значение `vm.swappiness` (по умолчанию `1`) |

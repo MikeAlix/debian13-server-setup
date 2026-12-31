@@ -20,7 +20,13 @@
 #      fail2ban.
 #
 #  Примеры:
-#    bash debian13-server-setup.sh                         # база + SSH-hardening
+#    bash debian13-server-setup.sh                         # меню в TTY; без TTY — полная настройка
+#    bash debian13-server-setup.sh --action full           # база + SSH-hardening
+#    bash debian13-server-setup.sh --menu                  # меню выбора действия
+#    bash debian13-server-setup.sh --action swap --swap-size 4
+#    bash debian13-server-setup.sh --action incus
+#    bash debian13-server-setup.sh --action logging --log-size 1
+#    bash debian13-server-setup.sh --action firewall --allow-tcp 443
 #    bash debian13-server-setup.sh --base-only             # только база
 #    bash debian13-server-setup.sh --base-only --swap-size 2 --yes  # swapfile 2G
 #    bash debian13-server-setup.sh --ssh-only              # только SSH-hardening
@@ -38,7 +44,7 @@ umask 022
 # иначе текущая SSH-сессия может оборваться посреди установки.
 export NEEDRESTART_MODE=l
 
-SCRIPT_VERSION="3.14.1"
+SCRIPT_VERSION="3.15.0"
 SETUP_ERRORS=0
 
 if [[ -t 1 ]]; then
@@ -89,6 +95,9 @@ ALLOWED_TCP_PORTS=""
 ALLOWED_UDP_PORTS=""
 FIREWALL_STATE_LOADED=0
 INCUS_BRIDGE_NAMES=()
+ACTION=""
+HAS_CLI_OPTIONS=0
+SHOW_MENU=0
 
 # ------------------------------ пути -----------------------------------------
 STATE_DIR="/etc/ssh-hardening"
@@ -128,6 +137,11 @@ usage() {
   bash debian13-server-setup.sh [опции]
 
 Опции:
+  --action <name>         Выполнить только одно действие (см. список ниже);
+                          без --action в интерактивном TTY открывается меню,
+                          с --yes или без TTY выполняется полная настройка
+  --only <name>           Синоним --action
+  --menu                  Принудительно показать меню выбора действия
   --base-only             Только базовая настройка: пакеты (mc, nano, htop,
                           net-tools и др.), PS1 в .bashrc, vm.swappiness,
                           swap, nftables. Без SSH-hardening
@@ -175,6 +189,30 @@ usage() {
                           входа администратора; Incus без --incus не ставится)
   -h, --help              Показать эту справку
   --version               Показать версию
+
+Действия для --action (--only):
+  full                    Полная настройка сервера (по умолчанию)
+  base                    Только базовая настройка (как --base-only)
+  ssh                     Только SSH-hardening и nftables (как --ssh-only)
+  packages                Установить/обновить базовые пакеты
+  swap                    Создать или пересоздать /swapfile
+  incus                   Установить Incus LTS 7.0 и btrfs-progs
+  hostname                Изменить имя хоста (/etc/hostname и /etc/hosts)
+  prompt                  Настроить цветной PS1 в .bashrc
+  swappiness              Настроить vm.swappiness
+  tuning                  Настроить sysctl/BBR-тюнинг
+  auto-updates            Настроить unattended-upgrades
+  ntp                     Включить синхронизацию времени (systemd-timesyncd)
+  logging                 Настроить journald и logrotate
+  firewall                Настроить nftables
+  fail2ban                Настроить fail2ban sshd jail
+  locale                  Настроить locales и часовой пояс
+
+Для выбора отдельного действия с параметрами используйте, например:
+  bash debian13-server-setup.sh --action swap --swap-size 4
+  bash debian13-server-setup.sh --action incus
+  bash debian13-server-setup.sh --action logging --log-size 1
+  bash debian13-server-setup.sh --action firewall --allow-tcp 443
 
 Базовая часть (по умолчанию):
   - apt-get update и apt-get upgrade -y для уже установленных пакетов
@@ -239,9 +277,161 @@ usage() {
 EOF
 }
 
+normalize_action() {
+  case "${1,,}" in
+    full|all)                          printf 'full' ;;
+    base|base-only)                    printf 'base' ;;
+    ssh|ssh-only|ssh-hardening)        printf 'ssh' ;;
+    packages|package|base-packages)    printf 'packages' ;;
+    swap|swapfile)                     printf 'swap' ;;
+    incus|incus-install)               printf 'incus' ;;
+    hostname|host)                     printf 'hostname' ;;
+    prompt|ps1|terminal)               printf 'prompt' ;;
+    swappiness)                        printf 'swappiness' ;;
+    tuning|sysctl|bbr)                 printf 'tuning' ;;
+    auto-updates|auto-update|updates|unattended-upgrades)
+                                       printf 'auto-updates' ;;
+    ntp|timesync|time-sync)            printf 'ntp' ;;
+    logging|logs|log|journald|logrotate)
+                                       printf 'logging' ;;
+    firewall|nftables|nft)             printf 'firewall' ;;
+    fail2ban|f2b)                      printf 'fail2ban' ;;
+    locale|locales|timezone|tz)        printf 'locale' ;;
+    *) return 1 ;;
+  esac
+}
+
+validate_action() {
+  [[ -n "$ACTION" ]] || return 0
+  local normalized
+  if ! normalized=$(normalize_action "$ACTION"); then
+    die "Неизвестное действие --action: ${ACTION}. Используйте: full, base, ssh, packages, swap, incus, hostname, prompt, swappiness, tuning, auto-updates, ntp, logging, firewall, fail2ban, locale."
+  fi
+  ACTION="$normalized"
+  case "$ACTION" in
+    swap)
+      [[ "$NO_SWAP" != "1" ]] || die "--action swap нельзя использовать вместе с --no-swap."
+      ;;
+    incus)
+      [[ "$INCUS_ARG" != "0" ]] || die "--action incus нельзя использовать вместе с --no-incus."
+      ;;
+    firewall)
+      [[ "$MANAGE_FIREWALL" == "1" ]] || die "--action firewall нельзя использовать вместе с --no-firewall."
+      ;;
+    fail2ban)
+      [[ "$FAIL2BAN" == "1" ]] || die "--action fail2ban нельзя использовать вместе с --no-fail2ban."
+      ;;
+    tuning)
+      [[ "$TUNING" == "1" ]] || die "--action tuning нельзя использовать вместе с --no-tuning."
+      ;;
+    auto-updates)
+      [[ "$AUTO_UPDATES" == "1" ]] || die "--action auto-updates нельзя использовать вместе с --no-auto-updates."
+      ;;
+  esac
+  if [[ "$ACTION" != "full" && "$ACTION" != "base" && "$ACTION" != "ssh" ]]; then
+    if [[ "$BASE_ONLY" == "1" || "$SSH_ONLY" == "1" ]]; then
+      die "--action ${ACTION} нельзя сочетать с --base-only/--ssh-only."
+    fi
+  fi
+  if [[ "$ACTION" == "base" && "$SSH_ONLY" == "1" ]]; then
+    die "--action base нельзя сочетать с --ssh-only."
+  fi
+  if [[ "$ACTION" == "ssh" && "$BASE_ONLY" == "1" ]]; then
+    die "--action ssh нельзя сочетать с --base-only."
+  fi
+}
+
+action_label() {
+  case "$1" in
+    full)         printf 'полная настройка сервера' ;;
+    base)         printf 'базовая настройка' ;;
+    ssh)          printf 'SSH-hardening и nftables' ;;
+    packages)     printf 'базовые пакеты' ;;
+    swap)         printf 'swapfile' ;;
+    incus)        printf 'Incus' ;;
+    hostname)     printf 'имя хоста' ;;
+    prompt)       printf 'PS1' ;;
+    swappiness)   printf 'vm.swappiness' ;;
+    tuning)       printf 'sysctl/BBR' ;;
+    auto-updates) printf 'автообновления' ;;
+    ntp)          printf 'NTP' ;;
+    logging)      printf 'журналирование' ;;
+    firewall)     printf 'nftables' ;;
+    fail2ban)     printf 'fail2ban' ;;
+    locale)       printf 'locales и часовой пояс' ;;
+    *)            printf '%s' "$1" ;;
+  esac
+}
+
+choose_action() {
+  [[ -z "$ACTION" ]] || return 0
+  if [[ "$LIST_ONLY" == "1" || ! -t 0 ]]; then
+    if [[ "$SHOW_MENU" == "1" ]]; then
+      die "--menu требует интерактивный TTY."
+    fi
+    ACTION="full"
+    return 0
+  fi
+  if [[ "$SHOW_MENU" != "1" && ( "$ASSUME_YES" == "1" || "$HAS_CLI_OPTIONS" == "1" ) ]]; then
+    ACTION="full"
+    return 0
+  fi
+  local choice=""
+  printf '\n%sЧто выполнить?%s\n' "$C_BOLD" "$C_RESET"
+  printf '  1) Полная настройка сервера (пакеты, swap, сеть, логи, SSH, nftables, Incus по вопросу)\n'
+  printf '  2) Только базовая настройка (без SSH-hardening)\n'
+  printf '  3) Только SSH-hardening и nftables\n'
+  printf '  4) Создать или изменить swapfile\n'
+  printf '  5) Установить Incus LTS 7.0\n'
+  printf '  6) Установить или обновить базовые пакеты\n'
+  printf '  7) Изменить имя хоста\n'
+  printf '  8) Настроить цветной PS1\n'
+  printf '  9) Настроить vm.swappiness\n'
+  printf ' 10) Настроить sysctl/BBR-тюнинг\n'
+  printf ' 11) Настроить автообновления\n'
+  printf ' 12) Настроить NTP\n'
+  printf ' 13) Настроить журналирование (journald/logrotate)\n'
+  printf ' 14) Настроить nftables\n'
+  printf ' 15) Настроить fail2ban\n'
+  printf ' 16) Настроить locales и часовой пояс\n'
+  printf '  0) Выход\n\n'
+  while true; do
+    read -r -p "Выберите пункт [1]: " choice || { info "Выбор не получен — выход."; exit 0; }
+    choice="${choice:-1}"
+    case "$choice" in
+      1|full|all)             ACTION="full" ;;
+      2|base|base-only)       ACTION="base" ;;
+      3|ssh|ssh-only)         ACTION="ssh" ;;
+      4|swap|swapfile)        ACTION="swap" ;;
+      5|incus)                ACTION="incus" ;;
+      6|packages|package)     ACTION="packages" ;;
+      7|hostname|host)        ACTION="hostname" ;;
+      8|prompt|ps1)           ACTION="prompt" ;;
+      9|swappiness)           ACTION="swappiness" ;;
+      10|tuning|sysctl)       ACTION="tuning" ;;
+      11|auto-updates|updates) ACTION="auto-updates" ;;
+      12|ntp)                 ACTION="ntp" ;;
+      13|logging|logs)        ACTION="logging" ;;
+      14|firewall|nftables)   ACTION="firewall" ;;
+      15|fail2ban|f2b)        ACTION="fail2ban" ;;
+      16|locale|locales|tz)   ACTION="locale" ;;
+      0|q|exit|quit|в)        info "Выход."; exit 0 ;;
+      *) warn "Введите номер пункта от 0 до 16."; continue ;;
+    esac
+    return 0
+  done
+}
+
 parse_args() {
+  if (( $# > 0 )); then HAS_CLI_OPTIONS=1; fi
   while [[ $# -gt 0 ]]; do
     case "$1" in
+      --action|--only)
+        [[ $# -ge 2 ]] || die "$1 требует название действия"
+        ACTION="$2"; shift 2 ;;
+      --action=*|--only=*)
+        ACTION="${1#*=}"; shift ;;
+      --menu)          SHOW_MENU=1; shift ;;
       --ssh-ports)     [[ $# -ge 2 ]] || die "--ssh-ports требует значение"; SSH_PORTS_ARG="$2"; shift 2 ;;
       --ssh-ports=*)   SSH_PORTS_ARG="${1#*=}"; shift ;;
       --admin-user)    [[ $# -ge 2 ]] || die "--admin-user требует значение"; ADMIN_USER_ARG="$2"; shift 2 ;;
@@ -3100,22 +3290,135 @@ check_firewall_owner() {
   fi
 }
 
-main() {
-  parse_args "$@"
-  validate_early_args
-  apply_dry_run_paths
-  if [[ "$BASE_ONLY" == "1" && "$SSH_ONLY" == "1" ]]; then
-    die "--base-only и --ssh-only нельзя использовать вместе."
-  fi
+ensure_action_packages() {
+  [[ "$DRY_RUN" == "1" ]] && return 0
+  local -a missing=()
+  local pkg
+  for pkg in "$@"; do
+    if ! grep -q 'install ok installed' <<< "$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || true)"; then
+      missing+=("$pkg")
+    fi
+  done
+  (( ${#missing[@]} == 0 )) && return 0
+  export DEBIAN_FRONTEND=noninteractive
+  info "Установка пакетов для действия: ${missing[*]}..."
+  apt-get update -y >/dev/null 2>&1 || { warn "apt-get update не удался"; return 1; }
+  apt-get install -y --no-install-recommends "${missing[@]}" >/dev/null 2>&1 \
+    || { warn "Не удалось установить пакеты: ${missing[*]}"; return 1; }
+  ok "Пакеты установлены: ${missing[*]}"
+  return 0
+}
 
-  check_root
-  if [[ "$LIST_ONLY" == "1" ]]; then
-    load_state
-    show_ssh_status
-    exit 0
-  fi
+run_single_action() {
+  local action="$1" fw_port f2b_port
+  local -a fw_ports=() f2b_ports=()
+  case "$action" in
+    packages)
+      BASE_SETUP=1
+      SSH_HARDENING=0
+      install_base_packages || return 1
+      ;;
+    swap)
+      BASE_SETUP=1
+      ensure_action_packages util-linux || return 1
+      configure_swap || return 1
+      ;;
+    incus)
+      load_state
+      INCUS_INSTALL=1
+      install_incus || return 1
+      ;;
+    hostname)
+      BASE_SETUP=1
+      prompt_hostname || return 1
+      ;;
+    prompt)
+      BASE_SETUP=1
+      configure_terminal_prompt || return 1
+      ;;
+    swappiness)
+      BASE_SETUP=1
+      configure_swappiness || return 1
+      ;;
+    tuning)
+      BASE_SETUP=1
+      TUNING=1
+      configure_sysctl_tuning || return 1
+      ;;
+    auto-updates)
+      BASE_SETUP=1
+      AUTO_UPDATES=1
+      ensure_action_packages unattended-upgrades || return 1
+      configure_auto_updates || return 1
+      ;;
+    ntp)
+      BASE_SETUP=1
+      ensure_action_packages systemd-timesyncd || return 1
+      configure_ntp || return 1
+      ;;
+    logging)
+      BASE_SETUP=1
+      ensure_action_packages logrotate || return 1
+      prompt_log_size || return 1
+      configure_logging || return 1
+      ;;
+    firewall)
+      MANAGE_FIREWALL=1
+      ensure_action_packages nftables iproute2 || return 1
+      check_firewall_owner
+      load_state
+      init_firewall_allowlist
+      while read -r fw_port; do
+        if [[ -n "$fw_port" ]]; then fw_ports+=("$fw_port"); fi
+      done < <(ssh_ports)
+      apply_firewall "${fw_ports[@]}" || return 1
+      ;;
+    fail2ban)
+      FAIL2BAN=1
+      load_state
+      while read -r f2b_port; do
+        if [[ -n "$f2b_port" ]]; then f2b_ports+=("$f2b_port"); fi
+      done < <(normalize_ssh_ports "$SSH_PORTS")
+      configure_fail2ban "${f2b_ports[@]}" || return 1
+      ;;
+    locale)
+      BASE_SETUP=1
+      ensure_action_packages locales tzdata || return 1
+      configure_locale_and_timezone || return 1
+      ;;
+    *)
+      warn "Неизвестное действие: ${action}"
+      return 1
+      ;;
+  esac
+  return 0
+}
 
-  check_os
+print_action_summary() {
+  printf '\n%s=== debian13-server-setup: %s ===%s\n' "$C_BOLD" "$(action_label "$ACTION")" "$C_RESET"
+  case "$ACTION" in
+    swap)
+      printf '  Swap: %s\n' "$(swapon --show --noheadings 2>/dev/null | awk '{print $1" ("$3")"}' | tr '\n' ' ' | sed 's/ $//' || true)"
+      ;;
+    incus)
+      printf '  Incus: %s\n' "$(incus_status_summary)"
+      ;;
+    logging)
+      printf '  Логи: %s\n' "$(logging_status_summary)"
+      ;;
+    firewall)
+      printf '  nftables: %s\n' "$(firewall_status_summary)"
+      ;;
+    hostname)
+      printf '  Hostname: %s\n' "$(hostname 2>/dev/null || true)"
+      ;;
+  esac
+  if [[ "$DRY_RUN" == "1" ]]; then
+    printf '  DRY-RUN: изменения не применялись\n'
+  fi
+}
+
+run_full_setup() {
   check_firewall_owner
   install_base_packages
   init_firewall_allowlist
@@ -3176,6 +3479,53 @@ main() {
     warn "Скрипт завершился с ошибками — проверьте сообщения выше."
     exit 1
   fi
+}
+
+main() {
+  parse_args "$@"
+  validate_early_args
+  validate_action
+  apply_dry_run_paths
+  if [[ "$BASE_ONLY" == "1" && "$SSH_ONLY" == "1" ]]; then
+    die "--base-only и --ssh-only нельзя использовать вместе."
+  fi
+
+  check_root
+  if [[ "$LIST_ONLY" == "1" ]]; then
+    load_state
+    show_ssh_status
+    exit 0
+  fi
+
+  check_os
+  choose_action
+  case "$ACTION" in
+    full)
+      run_full_setup
+      ;;
+    base)
+      BASE_SETUP=1
+      SSH_HARDENING=0
+      BASE_ONLY=1
+      run_full_setup
+      ;;
+    ssh)
+      BASE_SETUP=0
+      SSH_ONLY=1
+      run_full_setup
+      ;;
+    *)
+      if ! run_single_action "$ACTION"; then
+        warn "Действие '${ACTION}' завершилось с ошибкой."
+        exit 1
+      fi
+      print_action_summary
+      if [[ "$SETUP_ERRORS" == "1" ]]; then
+        warn "Действие завершилось с ошибками — проверьте сообщения выше."
+        exit 1
+      fi
+      ;;
+  esac
 }
 
 main "$@"
